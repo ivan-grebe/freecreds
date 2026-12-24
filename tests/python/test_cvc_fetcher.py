@@ -120,16 +120,19 @@ def test_parse_search_html_skips_unparseable_and_no_session_cards():
         "</h3>",
         '</h3><div class="term">No upcoming sessions matching your filter</div>',
         1,
-    ).replace("ENGL1A", "MATH1.5")
+    ).replace("ENGL1A", "1A")
     page = parse_search_html(html, term_code="FA26", modality="online_async")
     assert page.records == []
     assert page.no_matching_sessions == 1
-    assert page.unparseable == ["MATH1.5 - Reading & Writing"]
+    assert page.unparseable == ["1A - Reading & Writing"]
 
 
 @pytest.mark.parametrize("code,prefix,number", [
     ("E.S.L.003C", "E.S.L.", "003C"),
     ("WE186WELD", "WE", "186WELD"),
+    ("ACCT112.1", "ACCT", "112.1"),
+    ("LGBTQ+001", "LGBTQ+", "001"),
+    ("ECS307A4", "ECS", "307A4"),
 ])
 def test_parse_punctuated_subjects_and_full_course_suffixes(code, prefix, number):
     page = parse_search_html(

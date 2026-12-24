@@ -38,7 +38,7 @@ interface OfferingIndexes {
 
 const PREFIX_PARAM = {
   maxLength: 12,
-  pattern: /^[A-Z&/]+$/,
+  pattern: /^[A-Z&/.+]+$/,
   description: "a course prefix such as MATH",
 };
 

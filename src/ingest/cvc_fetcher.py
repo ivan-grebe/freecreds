@@ -43,7 +43,7 @@ MODALITIES = ("online_sync", "online_async")
 WRITE_COUNT_KEYS = ("written", "skipped_unknown_college", "skipped_missing_institution")
 
 _SEARCH_STRAINER = SoupStrainer(["div", "a"])
-_TITLE_TOKEN_RE = re.compile(r"^([A-Z][A-Z&/.]*)\s*([0-9]+[A-Z]*)(?=\s|$)")
+_TITLE_TOKEN_RE = re.compile(r"^([A-Z][A-Z&/.+]*)\s*([0-9]+(?:[.-][0-9]+)?[A-Z0-9]*)(?=\s|$)")
 
 
 def _empty_write_counts() -> dict[str, int]:
