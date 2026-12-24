@@ -20,7 +20,7 @@ FreeCreds helps California students find community-college courses that articula
 - Handle standalone equivalents and multi-course AND bundles correctly.
 - Filter by current and upcoming terms for CVC-listed online offerings.
 - Serve fast Cloudflare Pages Functions backed by D1.
-- Refresh data on a schedule through GitHub Actions and a Cloudflare Worker.
+- Refresh data on a schedule through GitHub Actions.
 
 ## Run locally
 
@@ -49,14 +49,13 @@ That runs Python and JavaScript lint, TypeScript typechecking, and both test sui
 
 ## Deployment
 
-Pushing to `main` deploys automatically: the [deploy workflow](.github/workflows/deploy.yml) runs the full check suite, applies database migrations, then publishes the Pages site and the refresh Worker. You can also trigger it manually from the Actions tab.
+Pushing to `main` deploys automatically: once CI passes, the [deploy workflow](.github/workflows/deploy.yml) applies database migrations and publishes the Pages site. You can also trigger it manually from the Actions tab, in which case it runs the full check suite first.
 
 To deploy by hand instead:
 
 ```bash
 npm run cf:db:schema
 npm run cf:deploy
-npm run cf:deploy:refresh
 ```
 
 The migration baseline represents the production schema as of September 5, 2026.
@@ -64,7 +63,7 @@ Older local SQLite databases should be regenerated before running ingestion.
 
 ### First-time database setup
 
-Create a D1 database, put its ID in `wrangler.toml` and `config/wrangler.refresh.toml`, then apply every migration:
+Create a D1 database, put its ID in `wrangler.toml`, then apply every migration:
 
 ```bash
 npm run cf:db:create
@@ -80,16 +79,18 @@ npm run cf:db:dump
 npm run cf:db:import
 ```
 
+### Data refresh
+
+The [refresh workflow](.github/workflows/refresh-data.yml) updates CVC offerings at 09:00 UTC on the 1st and 15th of each month. To refresh on demand, run it from the Actions tab and choose `cvc` or `assist`; an `assist` run can also refresh CVC offerings afterward.
+
 ### Secrets
 
 Repository secrets used by the deploy and refresh workflows:
 
 | Secret | Purpose |
 | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | Pages and Workers deploys, plus D1 read/write and export |
+| `CLOUDFLARE_API_TOKEN` | Pages deploys, plus D1 read/write and export |
 | `CLOUDFLARE_ACCOUNT_ID` | Account that owns the database |
-
-The scheduled Worker additionally needs `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO`, and `MANUAL_TRIGGER_TOKEN` as encrypted Worker secrets. Never commit their values.
 
 For production, configure Cloudflare rate limiting or WAF rules for `/api/*`, and review logging, caching, analytics, and retention settings.
 

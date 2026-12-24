@@ -6,7 +6,6 @@
   "scripts": {
     "cf:dev": "wrangler pages dev src/frontend --d1 DB",
     "cf:deploy": "wrangler pages deploy src/frontend --project-name freecreds",
-    "cf:deploy:refresh": "wrangler deploy --config config/wrangler.refresh.toml",
     "cf:typecheck": "tsc --noEmit",
     "cf:db:create": "wrangler d1 create freecreds-db-v2",
     "cf:db:schema": "wrangler d1 migrations apply freecreds-db-v2 --remote",

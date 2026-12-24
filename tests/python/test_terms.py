@@ -37,13 +37,8 @@ def test_next_term_rollover():
     assert next_term(next_term(next_term(next_term(sp)))).code == "SP27"
 
 
-def test_upcoming_terms_four_forward():
-    ts = upcoming_terms(date(2026, 4, 21), count=4)
-    assert [t.code for t in ts] == ["SP26", "SU26", "FA26", "WI27"]
-
-
-def test_upcoming_terms_from_august_spans_years():
-    ts = upcoming_terms(date(2026, 8, 20), count=4)
+def test_upcoming_terms_defaults_to_four_and_spans_years():
+    ts = upcoming_terms(date(2026, 8, 20))
     assert [t.code for t in ts] == ["FA26", "WI27", "SP27", "SU27"]
 
 

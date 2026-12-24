@@ -8,7 +8,8 @@ describe("frontend browser smoke test", () => {
   beforeEach(() => {
     vi.resetModules();
     const html = readFileSync(resolve("src/frontend/index.html"), "utf8")
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+      .replace(/<link\b[^>]*rel="stylesheet"[^>]*>/gi, "");
     document.open();
     document.write(html);
     document.close();
@@ -88,6 +89,33 @@ describe("frontend browser smoke test", () => {
     expect(request.searchParams.has("term")).toBe(false);
     expect(request.searchParams.has("async_only")).toBe(false);
     expect(document.activeElement?.id).toBe("output");
+  });
+
+  it("reports a server error when a failed search returns HTML", async () => {
+    await chooseCourse();
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("<h1>Bad gateway</h1>", { status: 502 }));
+    search();
+    await vi.waitFor(() => expect(document.querySelector("#output .error")).not.toBeNull());
+    const message = document.querySelector("#output .error")!.textContent;
+    expect(message).toContain("HTTP 502");
+    expect(message).not.toContain("connection");
+  });
+
+  it("applies the saved theme before the app loads and lets the toggle switch it", async () => {
+    const root = document.documentElement;
+    localStorage.setItem("theme", "dark");
+    try {
+      await import("../../src/frontend/theme-init.js");
+      expect(root.getAttribute("data-effective-theme")).toBe("dark");
+      await import("../../src/frontend/script.js");
+      document.querySelector<HTMLButtonElement>("#theme-toggle")!.click();
+      expect(root.getAttribute("data-effective-theme")).toBe("light");
+      expect(localStorage.getItem("theme")).toBe("light");
+    } finally {
+      localStorage.clear();
+      root.removeAttribute("data-theme");
+      root.removeAttribute("data-effective-theme");
+    }
   });
 
   it("clears the old course when the university is edited and closes its list on Tab", async () => {

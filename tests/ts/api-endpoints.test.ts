@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { buildCourseResponse } from "../../functions/api/courses";
 import { onRequestGet as getStatus } from "../../functions/api/status";
 import {
   buildReverseResponse,
+  matchingBundleModality,
+  onRequestGet as getReverse,
   parseCompanionIds,
   parseQuery,
   type ReverseQuery,
@@ -47,7 +49,11 @@ beforeEach(() => {
   `);
 });
 
-afterEach(() => database.sqlite.close());
+afterEach(() => {
+  database.sqlite.close();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe("D1 API queries executed against SQLite", () => {
   it("lists only current, non-terminated courses", async () => {
@@ -109,6 +115,31 @@ describe("D1 API queries executed against SQLite", () => {
     }]);
   });
 
+  it("reports async status when filtering async courses without a term", async () => {
+    vi.useFakeTimers({ now: new Date("2026-09-15T00:00:00Z"), toFake: ["Date"] });
+    database.sqlite.exec(`
+      INSERT INTO courses
+        (id, institution_id, course_identifier_parent_id, prefix, number, title, is_terminated)
+      VALUES (21, 2, 21, 'MATH', '2A', 'Sync Calculus', 0);
+      INSERT INTO reverse_index
+        (receiving_course_id, sending_cc_id, sending_course_id,
+         is_standalone_equivalent, companion_course_ids, academic_year_id)
+      VALUES (10, 2, 21, 1, '[]', 76);
+      INSERT INTO terms (id, code, label, season, year) VALUES
+        (101, 'FA26', 'Fall 2026', 'Fall', 2026);
+      INSERT INTO class_offerings
+        (institution_id, prefix, number, term_id, modality, source, fetched_at)
+      VALUES (2, 'MATH', '1A', 101, 'online_async', 'cvc', '2026-07-01'),
+        (2, 'MATH', '2A', 101, 'online_sync', 'cvc', '2026-07-01');
+    `);
+    const response = await buildReverseResponse({ DB: database.db }, {
+      ...query, asyncOnly: true,
+    });
+    const payload = await response.json();
+    expect(payload.results.map((row) => [row.cc_course.number, row.offering_status]))
+      .toEqual([["1A", "async_online"]]);
+  });
+
   it("rejects malformed and excessive term filters", async () => {
     const invalid = parseQuery(new Request(
       "https://freecreds.pages.dev/api/reverse"
@@ -132,15 +163,47 @@ describe("D1 API queries executed against SQLite", () => {
   });
 
   it("invalidates cache versions only after a completed refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const version = () => latestIngestVersion(database.db, ["assist", "cvc"]);
     const initial = await version();
     database.sqlite.exec(`
       INSERT INTO ingest_jobs (id, kind, status, requested_by, started_at, finished_at)
       VALUES ('job', 'cvc', 'failed', 'test', '2026-07-15', '2026-07-15T10:00:00Z');
     `);
+    vi.advanceTimersByTime(60_000);
     expect(await version()).toBe(initial);
     database.sqlite.exec("UPDATE ingest_jobs SET status = 'completed' WHERE id = 'job'");
-    expect(await version()).not.toBe(initial);
+    vi.advanceTimersByTime(59_999);
+    expect(await version()).toBe(initial);
+    vi.advanceTimersByTime(1);
+    expect(await version()).toBe("assist:never|cvc:2026-07-15T10:00:00Z");
+    expect(await latestIngestVersion(database.db, ["assist"])).toBe("assist:never");
+  });
+
+  it("serves repeated edge cache hits without querying D1", async () => {
+    const stored = new Map<string, Response>();
+    vi.stubGlobal("caches", {
+      default: {
+        match: async (request: Request) => stored.get(request.url)?.clone(),
+        put: async (request: Request, response: Response) => {
+          stored.set(request.url, response);
+        },
+      },
+    });
+    const pending: Promise<unknown>[] = [];
+    const get = () => getReverse({
+      env: { DB: database.db },
+      request: new Request(
+        "https://freecreds.pages.dev/api/reverse?university=CSUFULL&prefix=MATH&number=170A",
+      ),
+      waitUntil: (promise: Promise<unknown>) => pending.push(promise),
+    } as unknown as Parameters<typeof getReverse>[0]);
+
+    expect((await get()).headers.get("x-freecreds-cache")).toBe("MISS");
+    await Promise.all(pending);
+    const prepare = vi.spyOn(database.db, "prepare");
+    expect((await get()).headers.get("x-freecreds-cache")).toBe("HIT");
+    expect(prepare).not.toHaveBeenCalled();
   });
 
   it("reports the latest successful refresh, ignoring newer failures", async () => {
@@ -157,5 +220,21 @@ describe("D1 API queries executed against SQLite", () => {
       assist: null,
       cvc: "2026-07-15T10:00:00Z",
     });
+  });
+});
+
+describe("reverse lookup bundles", () => {
+  it.each([
+    ["members in different terms do not match", 11, "online_async", null],
+    ["all async members in one term match", 10, "online_async", "online_async"],
+    ["sync companion fails async-only", 10, "online_sync", null],
+  ] as const)("%s", (_name, companionTerm, companionModality, expected) => {
+    const offerings = new Map([
+      ["1|MATH|1A", new Map([[10, "online_async"]])],
+      ["1|MATH|1B", new Map([[companionTerm, companionModality]])],
+    ]);
+    expect(matchingBundleModality(
+      offerings, ["1|MATH|1A", "1|MATH|1B"], [10, 11], true,
+    ) ?? null).toBe(expected);
   });
 });

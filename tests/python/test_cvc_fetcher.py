@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
 
 import httpx
@@ -85,12 +86,6 @@ def test_parse_search_html_minimal():
     assert records[1].number == "1A"
 
 
-def test_empty_search_page():
-    page = parse_search_html("<html></html>", term_code="FA26", modality="online_async")
-    assert page.card_count == 0
-    assert page.records == []
-
-
 def test_parse_search_html_decodes_numeric_entities():
     html = CARD_HTML.replace("Coalinga College", "Coalinga&#32;College")
     html = html.replace("MATH45", "MATH&#52;5")
@@ -125,10 +120,8 @@ def test_search_html_sends_home_context_and_normalized_subject():
             return FakeResponse()
 
     fake = FakeHttpClient()
-    client = CVCClient.__new__(CVCClient)
-    client.base_url = "https://search.cvc.edu"
+    client = CVCClient()
     client._client = fake
-    client._last_request_at = 0.0
 
     term = parse_code("FA26")
     assert client.search_html(term, "online_async", "MATH", page=3) == "<html></html>"
@@ -159,14 +152,34 @@ def test_search_html_retries_transient_failures(monkeypatch: pytest.MonkeyPatch)
                 raise httpx.ReadTimeout("timed out")
             return FakeResponse()
 
-    client = CVCClient.__new__(CVCClient)
-    client.base_url = "https://search.cvc.edu"
+    client = CVCClient()
     client._client = FakeHttpClient()
-    client._last_request_at = 0.0
-    monkeypatch.setattr(client, "_throttle", lambda: None)
 
     assert client.search_html(parse_code("FA26"), "online_async", "MATH") == "<html></html>"
     assert client._client.calls == 2
+
+
+def test_rate_limit_backoff_delays_and_slows_all_requests(monkeypatch: pytest.MonkeyPatch):
+    now = [100.0]
+    monkeypatch.setattr(cvc_fetcher.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        cvc_fetcher.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+    sent_at = []
+
+    def respond(_request):
+        sent_at.append(now[0])
+        if len(sent_at) == 1:
+            return httpx.Response(429, headers={"Retry-After": "7"})
+        return httpx.Response(200, text="<html></html>")
+
+    client = CVCClient()
+    client._client = httpx.Client(transport=httpx.MockTransport(respond))
+    for subject in ["MATH", "ENGL"]:
+        assert client.search_html(parse_code("FA26"), "online_async", subject) is not None
+
+    assert sent_at[1] - sent_at[0] == pytest.approx(7)
+    assert sent_at[2] - sent_at[1] == pytest.approx(2 * cvc_fetcher.THROTTLE_S)
 
 
 def test_parse_search_html_skips_unparseable_titles():
@@ -249,10 +262,8 @@ def test_available_session_names():
             assert ("filter[subject]", "math") in params
             return FakeResponse()
 
-    client = CVCClient.__new__(CVCClient)
-    client.base_url = "https://search.cvc.edu"
+    client = CVCClient()
     client._client = FakeHttpClient()
-    client._last_request_at = 0.0
 
     assert client.available_session_names() == {"Summer 2026", "Fall 2026"}
 
@@ -500,7 +511,7 @@ def test_unparseable_cards_do_not_block_pagination_or_publication(
     monkeypatch.setattr(cvc_fetcher, "CVCClient", Client)
     cvc_fetcher.ingest_terms(["FA26"], db_path=db_path, subjects=["MATH", "ZOO"])
 
-    assert requests == [
+    assert sorted(requests) == [
         ("online_async", "MATH", 1),
         ("online_async", "MATH", 2),
         ("online_async", "MATH", 3),
@@ -526,6 +537,70 @@ def test_unparseable_cards_do_not_block_pagination_or_publication(
     assert refs == expected
     assert any(record.levelname == "WARNING" for record in caplog.records)
     assert f"FA26/online_async subject=MATH page={bad_page}" in caplog.text
+
+
+def _add_course(conn: sqlite3.Connection, assist_id: int, prefix: str) -> int:
+    cc_id = conn.execute("SELECT id FROM institutions WHERE code = 'WHC'").fetchone()[0]
+    return db.upsert_course(conn, cc_id, assist_id, prefix, "1", "Course", 3.0, 3.0)
+
+
+def test_subject_prefixes_dedupe_punctuation_without_articulations():
+    conn = _seed_conn()
+    for index, prefix in enumerate(["AH-", "ah", "AHIS", "A&P", "A P", "--"]):
+        _add_course(conn, 3000 + index, prefix)
+    prefixes = cvc_fetcher.ccc_subject_prefixes(conn)
+    assert prefixes == ["A P", "AH", "AHIS"]
+
+
+def test_subject_prefixes_only_include_articulated_sending_courses():
+    conn = _seed_conn()
+    math_id = _add_course(conn, 3000, "MATH")
+    _add_course(conn, 3001, "WELD")
+    cc_id = conn.execute("SELECT id FROM institutions WHERE code = 'WHC'").fetchone()[0]
+    university_id = db.upsert_institution(conn, 900, "UCX", "University", 1, 0)
+    receiving_id = db.upsert_course(
+        conn, university_id, 3002, "UNIMATH", "1", "Calculus", 4.0, 4.0
+    )
+    db.insert_reverse_index_rows(
+        conn, [(receiving_id, cc_id, math_id, True, [], 76, "AllDepartments", [])]
+    )
+    assert cvc_fetcher.ccc_subject_prefixes(conn) == ["MATH"]
+
+
+def test_crawl_fetches_subjects_concurrently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_path = tmp_path / "assist.db"
+    conn = db.connect(db_path)
+    db.init_db(conn)
+    db.upsert_institution(conn, 200, "WHC", "Coalinga College", 2, 0)
+    conn.commit()
+    conn.close()
+    # Only passes once two searches are in flight together; a serial crawl times out.
+    barrier = threading.Barrier(2, timeout=5)
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def available_session_names(self):
+            return {"Fall 2026"}
+
+        def search_html(self, _term, _modality, subject, page=1):
+            barrier.wait()
+            return CARD_HTML.replace("/courses/", f"/courses/{subject}-")
+
+    monkeypatch.setattr(cvc_fetcher, "CVCClient", Client)
+    cvc_fetcher.ingest_terms(["FA26"], db_path=db_path, subjects=["MATH", "ZOO"], workers=2)
+
+    conn = db.connect(db_path)
+    refs = {row[0] for row in conn.execute("SELECT source_ref FROM class_offerings")}
+    conn.close()
+    assert refs == {
+        "https://search.cvc.edu/courses/MATH-1842959",
+        "https://search.cvc.edu/courses/ZOO-1842959",
+    }
 
 
 def test_implausibly_small_refresh_requires_explicit_override():

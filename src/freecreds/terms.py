@@ -67,7 +67,7 @@ def next_term(t: Term) -> Term:
     return _make("SP", t.year)
 
 
-def upcoming_terms(today: date, count: int = 3) -> list[Term]:
+def upcoming_terms(today: date, count: int = 4) -> list[Term]:
     out: list[Term] = []
     t = current_term(today)
     for _ in range(count):

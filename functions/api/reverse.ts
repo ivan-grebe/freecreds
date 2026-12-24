@@ -19,6 +19,7 @@ import {
   json,
   parseBooleanParam,
   requireStringParam,
+  UNIVERSITY_PARAM,
 } from "../_shared/http";
 import { latestIngestVersion } from "../_shared/ingest-version";
 import { academicYearLabel, parseTermCode, upcomingTerms } from "../_shared/terms";
@@ -34,12 +35,6 @@ interface OfferingIndexes {
   modalities: Map<string, Map<number, string>>;
   sourceRefs: Map<string, Map<number, string>>;
 }
-
-const UNIVERSITY_PARAM = {
-  maxLength: 16,
-  pattern: /^[A-Z0-9]+$/,
-  description: "an institution code such as CSUFULL",
-};
 
 const PREFIX_PARAM = {
   maxLength: 12,
@@ -283,15 +278,7 @@ async function queryReverseRows(
   return await allRows<ReverseIndexRow>(env.DB.prepare(sql).bind(...params));
 }
 
-async function resolveOfferingTermIds(
-  env: Env,
-  selectedTermIds: number[],
-  asyncOnly: boolean,
-): Promise<number[]> {
-  if (selectedTermIds.length) return selectedTermIds;
-  if (!asyncOnly) {
-    return [];
-  }
+async function queryUpcomingTermIds(env: Env): Promise<number[]> {
   const codes = upcomingTerms(new Date(), 4).map((term) => term.code);
   const rows = await allRows<{ id: number }>(
     env.DB.prepare(
@@ -324,14 +311,14 @@ async function queryOfferings(
 
   const uniqueKeys = [...seen.values()];
   const maxKeysPerQuery = Math.max(1, Math.floor((90 - termIds.length) / 3));
-  for (const keyChunk of chunks(uniqueKeys, maxKeysPerQuery)) {
+  const chunkRows = await Promise.all(chunks(uniqueKeys, maxKeysPerQuery).map((keyChunk) => {
     const termMarks = placeholders(termIds.length);
     const keyMarks = tuplePlaceholders(keyChunk.length);
     const params: Array<string | number> = [...termIds];
     for (const key of keyChunk) {
       params.push(key.institutionId, key.prefix, key.number);
     }
-    const offRows = await allRows<OfferingRow & { term_id: number }>(
+    return allRows<OfferingRow & { term_id: number }>(
       env.DB.prepare(`
         SELECT institution_id, UPPER(prefix) AS prefix,
                UPPER(number) AS number, term_id, modality, source_ref
@@ -340,30 +327,30 @@ async function queryOfferings(
           AND (institution_id, prefix, number) IN (VALUES ${keyMarks})
       `).bind(...params),
     );
-    for (const offering of offRows) {
-      const key = offeringKey(offering.institution_id, offering.prefix, offering.number);
-      let byTerm = modalities.get(key);
-      if (!byTerm) {
-        byTerm = new Map<number, string>();
-        modalities.set(key, byTerm);
-      }
-      const existingModality = byTerm.get(offering.term_id);
-      const preferred = preferredModality(existingModality, offering.modality);
-      byTerm.set(offering.term_id, preferred);
+  }));
+  for (const offering of chunkRows.flat()) {
+    const key = offeringKey(offering.institution_id, offering.prefix, offering.number);
+    let byTerm = modalities.get(key);
+    if (!byTerm) {
+      byTerm = new Map<number, string>();
+      modalities.set(key, byTerm);
+    }
+    const existingModality = byTerm.get(offering.term_id);
+    const preferred = preferredModality(existingModality, offering.modality);
+    byTerm.set(offering.term_id, preferred);
 
-      if (!offering.source_ref) continue;
-      let refsByTerm = sourceRefs.get(key);
-      if (!refsByTerm) {
-        refsByTerm = new Map<number, string>();
-        sourceRefs.set(key, refsByTerm);
-      }
-      const existingRef = refsByTerm.get(offering.term_id);
-      if (
-        preferred === offering.modality
-        && (preferred !== existingModality || !existingRef || offering.source_ref < existingRef)
-      ) {
-        refsByTerm.set(offering.term_id, offering.source_ref);
-      }
+    if (!offering.source_ref) continue;
+    let refsByTerm = sourceRefs.get(key);
+    if (!refsByTerm) {
+      refsByTerm = new Map<number, string>();
+      sourceRefs.set(key, refsByTerm);
+    }
+    const existingRef = refsByTerm.get(offering.term_id);
+    if (
+      preferred === offering.modality
+      && (preferred !== existingModality || !existingRef || offering.source_ref < existingRef)
+    ) {
+      refsByTerm.set(offering.term_id, offering.source_ref);
     }
   }
 
@@ -401,17 +388,17 @@ async function queryCompanions(
     parsedRows.flatMap((item) => [...item.companionIds, ...item.receivingCompanionIds]),
   );
 
-  for (const idChunk of chunks(allIds, 80)) {
-    const rows = await allRows<ReceivingCourseRow>(
+  const chunkRows = await Promise.all(chunks(allIds, 80).map((idChunk) => (
+    allRows<ReceivingCourseRow>(
       env.DB.prepare(`
         SELECT id, prefix, number, title, min_units, max_units
         FROM courses
         WHERE id IN (${placeholders(idChunk.length)})
       `).bind(...idChunk),
-    );
-    for (const row of rows) {
-      companionMap.set(row.id, courseRowToObj(row));
-    }
+    )
+  )));
+  for (const row of chunkRows.flat()) {
+    companionMap.set(row.id, courseRowToObj(row));
   }
 
   return companionMap;
@@ -477,7 +464,7 @@ function reverseCacheKey(query: ReverseQuery): string {
     async: query.asyncOnly ? "1" : "0",
   });
   for (const termCode of [...query.termCodes].sort()) params.append("term", termCode);
-  return `reverse-v3?${params.toString()}`;
+  return `reverse-v4?${params.toString()}`;
 }
 
 function assistAgreementUrl(yearId: number, sendingId: number, receivingId: number): string {
@@ -493,30 +480,34 @@ function assistAgreementUrl(yearId: number, sendingId: number, receivingId: numb
 }
 
 export async function buildReverseResponse(env: Env, query: ReverseQuery): Promise<Response> {
-  const uni = await env.DB.prepare(
-    "SELECT id, assist_id, code, name FROM institutions WHERE code = ? COLLATE NOCASE",
-  ).bind(query.university).first<InstitutionRow & { assist_id: number }>();
+  const uni = await env.DB.prepare(`
+    SELECT id, assist_id, code, name,
+           (SELECT MAX(academic_year_id) FROM articulations
+            WHERE university_id = institutions.id) AS year_id
+    FROM institutions
+    WHERE code = ? COLLATE NOCASE
+  `).bind(query.university)
+    .first<InstitutionRow & { assist_id: number; year_id: number | null }>();
   if (!uni) {
     return error(404, `Unknown university code ${JSON.stringify(query.university)}`);
   }
-
-  const year = await env.DB.prepare(`
-    SELECT MAX(academic_year_id) AS year_id FROM articulations
-    WHERE university_id = ?
-  `).bind(uni.id).first<{ year_id: number | null }>();
-  const yearId = year?.year_id ?? null;
+  const yearId = uni.year_id;
 
   const course = await getReceivingCourse(env, uni, query, yearId);
   if (course instanceof Response) {
     return course;
   }
 
-  const terms = await resolveTerms(env, query.termCodes);
+  const hasTermFilter = query.termCodes.length > 0;
+  const [terms, reverseRows, noArtRows, upcomingTermIds] = await Promise.all([
+    resolveTerms(env, query.termCodes),
+    queryReverseRows(env, course.id, yearId, query.standaloneOnly),
+    queryNoArticulation(env, course.id, yearId),
+    query.asyncOnly && !hasTermFilter ? queryUpcomingTermIds(env) : [],
+  ]);
   const selectedTermIds = terms.flatMap((term) => term.id == null ? [] : [term.id]);
-  const rows = query.termCodes.length && !selectedTermIds.length
-    ? []
-    : await queryReverseRows(env, course.id, yearId, query.standaloneOnly);
-  const offeringTermIds = await resolveOfferingTermIds(env, selectedTermIds, query.asyncOnly);
+  const offeringTermIds = hasTermFilter ? selectedTermIds : upcomingTermIds;
+  const rows = hasTermFilter && !selectedTermIds.length ? [] : reverseRows;
 
   const parsedRows = rows.map((row) => ({
     row,
@@ -597,7 +588,7 @@ export async function buildReverseResponse(env: Env, query: ReverseQuery): Promi
       receiving_companion_courses: receivingCompanionIds.map(
         (id) => companionMap.get(id) || { id },
       ),
-      offering_status: query.termCodes.length ? offeringStatus(modality) : "unknown",
+      offering_status: offeringStatus(modality),
       offering_terms: offeringTerms,
       sources,
       academic_year_id: row.academic_year_id,
@@ -605,8 +596,6 @@ export async function buildReverseResponse(env: Env, query: ReverseQuery): Promi
       assist_url: assistAgreementUrl(row.academic_year_id, row.cc_assist_id, uni.assist_id),
     });
   }
-
-  const noArtRows = await queryNoArticulation(env, course.id, yearId);
 
   return json({
     query: {

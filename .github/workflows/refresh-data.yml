@@ -1,10 +1,8 @@
 name: Refresh Cloudflare D1 data
 
 on:
-  repository_dispatch:
-    types:
-      - freecreds-cvc-refresh
-      - freecreds-assist-refresh
+  schedule:
+    - cron: "0 9 1,15 * *"
   workflow_dispatch:
     inputs:
       job:
@@ -16,13 +14,13 @@ on:
           - cvc
           - assist
       enqueue_cvc_after_assist:
-        description: Queue a separate CVC refresh after a successful ASSIST refresh
+        description: Also refresh CVC offerings after a successful ASSIST refresh
         required: false
         default: false
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: freecreds-d1-refresh
@@ -30,17 +28,11 @@ concurrency:
 
 env:
   D1_DATABASE_NAME: freecreds-db-v2
-  EVENT_ACTION: ${{ github.event.action }}
-  PAYLOAD_KIND: ${{ github.event.client_payload.kind }}
-  PAYLOAD_JOB_ID: ${{ github.event.client_payload.job_id }}
-  PAYLOAD_ENQUEUE_CVC: ${{ github.event.client_payload.enqueue_cvc }}
-  INPUT_JOB: ${{ inputs.job }}
-  INPUT_ENQUEUE_CVC: ${{ inputs.enqueue_cvc_after_assist }}
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 330
 
     steps:
       - name: Check out repository
@@ -48,43 +40,24 @@ jobs:
 
       - name: Select refresh job
         id: refresh
+        env:
+          KIND: ${{ inputs.job || 'cvc' }}
+          ENQUEUE_CVC: ${{ inputs.enqueue_cvc_after_assist || false }}
         shell: bash
         run: |
-          KIND="${PAYLOAD_KIND:-$INPUT_JOB}"
-          if [[ -z "$KIND" ]]; then
-            case "$EVENT_ACTION" in
-              freecreds-cvc-refresh) KIND="cvc" ;;
-              freecreds-assist-refresh) KIND="assist" ;;
-            esac
-          fi
-          if [[ "$KIND" != "cvc" && "$KIND" != "assist" ]]; then
-            echo "Unsupported refresh kind: $KIND" >&2
-            exit 1
-          fi
-
-          ENQUEUE_CVC="${PAYLOAD_ENQUEUE_CVC:-$INPUT_ENQUEUE_CVC}"
-          case "$ENQUEUE_CVC" in
-            true|True|TRUE|1|yes|Yes|YES) ENQUEUE_CVC="true" ;;
-            *) ENQUEUE_CVC="false" ;;
-          esac
-
-          JOB_ID="$PAYLOAD_JOB_ID"
-          if [[ -z "$JOB_ID" ]]; then
-            JOB_ID="${KIND}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          fi
-          if [[ -n "$JOB_ID" && ! "$JOB_ID" =~ ^[A-Za-z0-9._:-]+$ ]]; then
-            echo "Invalid job ID" >&2
-            exit 1
-          fi
-
-          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
-          echo "enqueue_cvc_after_assist=$ENQUEUE_CVC" >> "$GITHUB_OUTPUT"
-          echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
+          RUN_KEY="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "kind=$KIND"
+            echo "enqueue_cvc_after_assist=$ENQUEUE_CVC"
+            echo "job_id=${KIND}-${RUN_KEY}"
+            echo "cvc_job_id=cvc-${RUN_KEY}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.11"
+          cache: pip
 
       - name: Set up Node
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
@@ -145,11 +118,14 @@ jobs:
           )"
           echo "codes=$TERMS" >> "$GITHUB_OUTPUT"
 
-      - name: Export CVC base tables from private D1
-        if: steps.refresh.outputs.kind == 'cvc'
+      # Both refreshes need stable institution/course IDs, and the ASSIST import
+      # rewrites class_offerings, so existing CVC rows must be carried through it.
+      # CVC runs also export reverse_index so the crawler only queries articulated prefixes.
+      - name: Export base tables from private D1
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          JOB_KIND: ${{ steps.refresh.outputs.kind }}
         shell: bash
         run: |
           python - <<'PY'
@@ -163,53 +139,24 @@ jobs:
           finally:
               connection.close()
           PY
+          EXTRA_TABLES=()
+          if [[ "$JOB_KIND" == "cvc" ]]; then
+            EXTRA_TABLES=(--table reverse_index)
+          fi
           npx wrangler d1 export "$D1_DATABASE_NAME" \
             --remote \
-            --output d1_cvc_base.sql \
+            --output d1_base.sql \
             --table institutions \
             --table courses \
             --table terms \
             --table class_offerings \
+            "${EXTRA_TABLES[@]}" \
             --no-schema
-          sqlite3 data/assist.db < d1_cvc_base.sql
-
-      # Keep runtime-owned offering rows and their stable institution/course IDs.
-      # The ASSIST ingester replaces articulation data but does not own CVC data.
-      - name: Export retained runtime data from private D1
-        if: steps.refresh.outputs.kind == 'assist'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        shell: bash
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          from freecreds import db
-
-          connection = db.connect(Path("data/assist.db"))
-          try:
-              db.init_db(connection)
-              connection.commit()
-          finally:
-              connection.close()
-          PY
-          npx wrangler d1 export "$D1_DATABASE_NAME" \
-            --remote \
-            --output d1_assist_base.sql \
-            --table institutions \
-            --table courses \
-            --table terms \
-            --table class_offerings \
-            --no-schema
-          sqlite3 data/assist.db < d1_assist_base.sql
+          sqlite3 data/assist.db < d1_base.sql
 
       - name: Refresh ASSIST articulations
         if: steps.refresh.outputs.kind == 'assist'
         run: python -m freecreds.ingester --all
-
-      - name: Refresh CVC offerings
-        if: steps.refresh.outputs.kind == 'cvc'
-        run: python -m freecreds.cvc_fetcher --terms "${{ steps.terms.outputs.codes }}"
 
       - name: Seed upcoming terms
         run: |
@@ -235,15 +182,6 @@ jobs:
               connection.close()
           PY
 
-      - name: Import CVC offerings into D1
-        if: steps.refresh.outputs.kind == 'cvc'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          node scripts/dump-cvc-for-d1.mjs data/assist.db d1_cvc_import "${{ steps.terms.outputs.codes }}"
-          node scripts/import-d1-chunks.mjs d1_cvc_import "$D1_DATABASE_NAME"
-
       - name: Import full ASSIST data into D1
         if: steps.refresh.outputs.kind == 'assist'
         env:
@@ -253,54 +191,68 @@ jobs:
           node scripts/dump-sqlite-for-d1.mjs data/assist.db d1_import
           node scripts/import-d1-chunks.mjs d1_import "$D1_DATABASE_NAME"
 
-      - name: Queue CVC refresh after ASSIST
+      # Completed before the CVC phase so a CVC failure cannot mark ASSIST failed.
+      - name: Mark ASSIST job completed
+        if: steps.refresh.outputs.kind == 'assist'
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          JOB_ID: ${{ steps.refresh.outputs.job_id }}
+        shell: bash
+        run: |
+          NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          printf "UPDATE ingest_jobs SET status = 'completed', finished_at = '%s' WHERE id = '%s';\n" "$NOW" "$JOB_ID" > assist_done.sql
+          npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file assist_done.sql --yes
+
+      - name: Record follow-up CVC job
         if: steps.refresh.outputs.kind == 'assist' && steps.refresh.outputs.enqueue_cvc_after_assist == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          JOB_ID: ${{ steps.refresh.outputs.cvc_job_id }}
         shell: bash
         run: |
-          CVC_JOB_ID="cvc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          cat > cvc_job.sql <<SQL
-          INSERT INTO ingest_jobs
-            (id, kind, status, requested_by, started_at, metadata)
-          VALUES
-            ('$CVC_JOB_ID', 'cvc', 'dispatched', 'assist-refresh', '$NOW',
-             '{"dispatch_target":"github_repository_dispatch","parent_run_id":"${GITHUB_RUN_ID}"}');
-          SQL
-          npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file cvc_job.sql --yes
-          curl -fsSL \
-            -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches" \
-            -d "{\"event_type\":\"freecreds-cvc-refresh\",\"client_payload\":{\"kind\":\"cvc\",\"job_id\":\"$CVC_JOB_ID\",\"requested_by\":\"assist-refresh\"}}"
+          printf "INSERT OR IGNORE INTO ingest_jobs (id, kind, status, requested_by, started_at) VALUES ('%s', 'cvc', 'dispatched', 'assist-refresh', '%s');\n" "$JOB_ID" "$NOW" > cvc_started.sql
+          npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file cvc_started.sql --yes
 
-      - name: Mark ingest job completed
-        if: success() && steps.refresh.outputs.job_id != ''
+      - name: Refresh CVC offerings
+        if: steps.refresh.outputs.kind == 'cvc' || steps.refresh.outputs.enqueue_cvc_after_assist == 'true'
+        run: python -m freecreds.cvc_fetcher --terms "${{ steps.terms.outputs.codes }}"
+
+      - name: Import CVC offerings into D1
+        if: steps.refresh.outputs.kind == 'cvc' || steps.refresh.outputs.enqueue_cvc_after_assist == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          node scripts/dump-cvc-for-d1.mjs data/assist.db d1_cvc_import "${{ steps.terms.outputs.codes }}"
+          node scripts/import-d1-chunks.mjs d1_cvc_import "$D1_DATABASE_NAME"
+
+      - name: Mark CVC job completed
+        if: steps.refresh.outputs.kind == 'cvc' || steps.refresh.outputs.enqueue_cvc_after_assist == 'true'
         continue-on-error: true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          JOB_ID: ${{ steps.refresh.outputs.job_id }}
+          JOB_ID: ${{ steps.refresh.outputs.cvc_job_id }}
         shell: bash
         run: |
           NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          printf "UPDATE ingest_jobs SET status = 'completed', finished_at = '%s' WHERE id = '%s';\n" "$NOW" "$JOB_ID" > job_done.sql
-          npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file job_done.sql --yes
+          printf "UPDATE ingest_jobs SET status = 'completed', finished_at = '%s' WHERE id = '%s';\n" "$NOW" "$JOB_ID" > cvc_done.sql
+          npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file cvc_done.sql --yes
 
       - name: Mark ingest job failed
-        if: failure() && steps.refresh.outputs.job_id != ''
+        if: (failure() || cancelled()) && steps.refresh.outputs.job_id != ''
         continue-on-error: true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           JOB_ID: ${{ steps.refresh.outputs.job_id }}
+          CVC_JOB_ID: ${{ steps.refresh.outputs.cvc_job_id }}
         shell: bash
         run: |
           NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          printf "UPDATE ingest_jobs SET status = 'failed', error = 'GitHub Actions refresh failed; inspect run %s', finished_at = '%s' WHERE id = '%s';\n" "$GITHUB_RUN_ID" "$NOW" "$JOB_ID" > job_failed.sql
+          printf "UPDATE ingest_jobs SET status = 'failed', error = 'GitHub Actions refresh failed or was cancelled; inspect run %s', finished_at = '%s' WHERE id IN ('%s', '%s') AND status = 'dispatched';\n" "$GITHUB_RUN_ID" "$NOW" "$JOB_ID" "$CVC_JOB_ID" > job_failed.sql
           npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file job_failed.sql --yes

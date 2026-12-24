@@ -1,8 +1,4 @@
-import { json } from "../_shared/http";
-
-interface Env {
-  DB: D1Database;
-}
+import { type Env, json } from "../_shared/http";
 
 interface RefreshRow {
   kind: "assist" | "cvc";

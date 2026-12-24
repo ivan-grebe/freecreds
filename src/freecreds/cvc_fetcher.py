@@ -11,12 +11,16 @@ import logging
 import re
 import sqlite3
 import sys
+import threading
 import time
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from html import unescape
 from html.parser import HTMLParser
+from itertools import product
 from pathlib import Path
 
 import httpx
@@ -29,7 +33,10 @@ log = logging.getLogger(__name__)
 
 CVC_BASE_URL = "https://search.cvc.edu"
 USER_AGENT = "FreeCreds/0.1 (+https://github.com/ivan-grebe/freecreds)"
-THROTTLE_S = 0.6
+THROTTLE_S = 0.15  # shared by all workers
+MAX_THROTTLE_S = 1.2
+MAX_RETRY_AFTER_S = 60
+DEFAULT_WORKERS = 4
 CVC_MAX_RETRIES = 4
 CVC_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 MAX_PAGES_PER_QUERY = 1_000  # emergency ceiling if CVC omits its advertised final page
@@ -72,6 +79,13 @@ class SearchPage:
     card_count: int
     no_matching_sessions: int
     unparseable: list[str]
+
+
+@dataclass
+class SubjectCrawl:
+    records: list[OfferingRecord]
+    pages: int = 0
+    no_matching_sessions: int = 0
 
 
 _CARD_SPLIT = re.compile(r'<div class="course border-gray-400[^"]*"', re.IGNORECASE)
@@ -165,6 +179,34 @@ def parse_session_names(html: str) -> set[str]:
     return parser.session_names
 
 
+class _RateLimiter:
+    """Space requests across threads, slowing down whenever CVC returns 429."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._interval = THROTTLE_S
+        self._next_request_at = 0.0
+
+    def wait(self) -> None:
+        # Sleeping with the lock held keeps queued workers behind a backoff.
+        with self._lock:
+            delay = self._next_request_at - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            self._next_request_at = time.monotonic() + self._interval
+            self._interval = max(THROTTLE_S, self._interval * 0.99)
+
+    def back_off(self, delay: float) -> None:
+        with self._lock:
+            self._interval = min(MAX_THROTTLE_S, self._interval * 2)
+            self._next_request_at = max(self._next_request_at, time.monotonic() + delay)
+
+
+def _retry_after_seconds(response: httpx.Response) -> int:
+    value = response.headers.get("Retry-After", "")
+    return min(int(value), MAX_RETRY_AFTER_S) if value.isdecimal() else 0
+
+
 class CVCClient:
     def __init__(self, base_url: str = CVC_BASE_URL):
         self.base_url = base_url.rstrip("/")
@@ -173,7 +215,7 @@ class CVCClient:
             headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
             follow_redirects=True,
         )
-        self._last_request_at = 0.0
+        self._limiter = _RateLimiter()
 
     def close(self) -> None:
         self._client.close()
@@ -184,12 +226,6 @@ class CVCClient:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _throttle(self) -> None:
-        gap = time.monotonic() - self._last_request_at
-        if gap < THROTTLE_S:
-            time.sleep(THROTTLE_S - gap)
-        self._last_request_at = time.monotonic()
-
     def available_session_names(self) -> set[str] | None:
         """Fetch the term labels currently advertised by CVC.
 
@@ -197,7 +233,7 @@ class CVCClient:
         their requested terms rather than interpreting the failure as an empty
         catalog.
         """
-        self._throttle()
+        self._limiter.wait()
         params = [
             ("filter[search_type]", "open_search"),
             ("filter[search_all_universities]", "false"),
@@ -223,6 +259,9 @@ class CVCClient:
         """Retry transient CVC HTTP failures."""
         last_error: httpx.HTTPError | None = None
         for attempt in range(1, CVC_MAX_RETRIES + 1):
+            delay = 2 ** (attempt - 1)
+            rate_limited = False
+            self._limiter.wait()
             try:
                 response = self._client.get(url, params=params)
             except httpx.HTTPError as exc:
@@ -234,8 +273,10 @@ class CVCClient:
                 detail = f"HTTP {response.status_code}"
                 if attempt == CVC_MAX_RETRIES:
                     return response
+                rate_limited = response.status_code == 429
+                if rate_limited:
+                    delay = max(delay, _retry_after_seconds(response))
             if attempt < CVC_MAX_RETRIES:
-                delay = 2 ** (attempt - 1)
                 log.warning(
                     "CVC request failed (page %d, attempt %d/%d): %s; retrying in %ds",
                     page,
@@ -244,7 +285,10 @@ class CVCClient:
                     detail,
                     delay,
                 )
-                time.sleep(delay)
+                if rate_limited:
+                    self._limiter.back_off(delay)
+                else:
+                    time.sleep(delay)
         assert last_error is not None
         raise last_error
 
@@ -256,7 +300,6 @@ class CVCClient:
         page: int = 1,
     ) -> str | None:
         """GET one page of CVC search results. Returns HTML text or None on error."""
-        self._throttle()
         params = [
             ("filter[search_type]", "open_search"),
             ("filter[search_all_universities]", "false"),
@@ -449,15 +492,27 @@ def ensure_term(conn: sqlite3.Connection, term: Term) -> int:
 
 
 def ccc_subject_prefixes(conn: sqlite3.Connection) -> list[str]:
-    """Distinct subject prefixes for CCC courses already in the DB."""
+    """CCC subject prefixes worth searching, one per distinct CVC query.
+
+    Only articulated prefixes matter, but an empty reverse_index means
+    articulations were never loaded, so every CCC prefix is returned.
+    """
     rows = conn.execute(
         """SELECT DISTINCT UPPER(c.prefix) AS p
            FROM courses c
            JOIN institutions i ON i.id = c.institution_id
            WHERE i.category = 'CCC'
+             AND (c.id IN (SELECT sending_course_id FROM reverse_index)
+                  OR NOT EXISTS (SELECT 1 FROM reverse_index))
            ORDER BY p"""
     ).fetchall()
-    return [r[0] for r in rows if r[0]]
+    by_token: dict[str, str] = {}
+    for (prefix,) in rows:
+        # CVC ignores punctuation in filter[subject]: "AH" and "AH-" match the same cards.
+        token = re.sub(r"[^a-z0-9]+", " ", (prefix or "").lower()).strip()
+        if token:
+            by_token.setdefault(token, prefix)
+    return list(by_token.values())
 
 
 def _filter_available_terms(terms: list[Term], fixture_path: Path | None) -> list[Term]:
@@ -504,19 +559,19 @@ def _ingest_fixture(
     return totals
 
 
-def _crawl_subject(
+def _fetch_subject(
     client: CVCClient,
-    conn: sqlite3.Connection,
     term: Term,
     modality: str,
     subject: str,
-    lookups: OfferingLookups,
-) -> tuple[dict[str, int], int, int]:
-    totals = _empty_write_counts()
-    cards = 0
-    pages = 0
-    last_page: int | None = None
+    stop: threading.Event,
+) -> SubjectCrawl:
+    """Fetch every page of one search. Runs on worker threads, so it never touches SQLite."""
+    crawl = SubjectCrawl([])
+    last_page = 0
     for page in range(1, MAX_PAGES_PER_QUERY + 1):
+        if stop.is_set():
+            return crawl
         html = client.search_html(term, modality, subject, page=page)
         if html is None:
             raise RuntimeError(
@@ -526,40 +581,61 @@ def _crawl_subject(
             )
         parsed = parse_search_html(html, term_code=term.code, modality=modality)
         if parsed.card_count == 0:
-            break
-        last_page = max(last_page or 0, advertised_last_page(html) or 0) or None
-        records = parsed.records
+            return crawl
         if parsed.unparseable:
             log.warning(
                 "Skipping %d/%d unrecognized CVC cards at %s/%s subject=%s page=%d: %s",
                 len(parsed.unparseable), parsed.card_count, term.code, modality, subject, page,
                 "; ".join(parsed.unparseable[:3]),
             )
-        counts = write_offerings(conn, records, term, staging=True, lookups=lookups)
-        _add_write_counts(totals, counts)
-        cards += len(records)
-        pages += 1
-        log.info(
-            "    %s/%s subj=%s p%d: %d offerings parsed, %d without matching sessions, %d upserts",
-            term.code,
-            modality,
-            subject,
-            page,
-            len(records),
-            parsed.no_matching_sessions,
-            counts["written"],
-        )
-        if last_page is not None and page >= last_page:
-            break
-        if not has_next_page(html):
-            break
-        if page == MAX_PAGES_PER_QUERY:
-            raise RuntimeError(
-                "CVC refresh hit the pagination safety cap at "
-                f"{term.code}/{modality} subject={subject}; "
-                "existing offerings were preserved"
-            )
-    return totals, cards, pages
+        crawl.records.extend(parsed.records)
+        crawl.pages += 1
+        crawl.no_matching_sessions += parsed.no_matching_sessions
+        last_page = max(last_page, advertised_last_page(html) or 0)
+        if page == last_page or not has_next_page(html):
+            return crawl
+    raise RuntimeError(
+        "CVC refresh hit the pagination safety cap at "
+        f"{term.code}/{modality} subject={subject}; "
+        "existing offerings were preserved"
+    )
+
+
+def _stage_live_offerings(
+    conn: sqlite3.Connection,
+    terms: list[Term],
+    subjects: list[str],
+    lookups: OfferingLookups,
+    workers: int,
+) -> dict[str, int]:
+    """Crawl on worker threads while this thread performs every SQLite write."""
+    totals = _empty_write_counts()
+    stop = threading.Event()
+    with CVCClient() as client:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            for term, modality in product(terms, MODALITIES):
+                fetch = partial(_fetch_subject, client, term, modality, stop=stop)
+                # map() yields in subject order, keeping overlapping upserts deterministic.
+                for index, (subject, crawl) in enumerate(
+                    zip(subjects, pool.map(fetch, subjects)), start=1
+                ):
+                    counts = write_offerings(
+                        conn, crawl.records, term, staging=True, lookups=lookups
+                    )
+                    _add_write_counts(totals, counts)
+                    if crawl.pages:
+                        log.info(
+                            "  %s/%s subj=%s [%d/%d]: %d offerings, "
+                            "%d without matching sessions, %d upserts (%d pages)",
+                            term.code, modality, subject, index, len(subjects),
+                            len(crawl.records), crawl.no_matching_sessions,
+                            counts["written"], crawl.pages,
+                        )
+        finally:
+            stop.set()
+            pool.shutdown(cancel_futures=True)
+    return totals
 
 
 def _crawl_live_offerings(
@@ -570,42 +646,20 @@ def _crawl_live_offerings(
     lookups: OfferingLookups,
     *,
     allow_small_refresh: bool = False,
+    workers: int = DEFAULT_WORKERS,
 ) -> dict[str, int]:
     _prepare_offering_staging(conn)
-    totals = _empty_write_counts()
     log.info(
-        "Estimated minimum runtime: %.1f min (pagination extends this)",
+        "Estimated minimum runtime: %.1f min with %d workers (pagination extends this)",
         THROTTLE_S * len(MODALITIES) * len(subjects) * len(terms) / 60.0,
+        workers,
     )
-    with CVCClient() as client:
-        for term in terms:
-            term_total = 0
-            for modality in MODALITIES:
-                for index, subject in enumerate(subjects, start=1):
-                    counts, cards, pages = _crawl_subject(
-                        client, conn, term, modality, subject, lookups
-                    )
-                    _add_write_counts(totals, counts)
-                    term_total += counts["written"]
-                    if cards:
-                        log.info(
-                            "  %s / %s subj=%-8s [%d/%d] %d cards (%d pages)",
-                            term.code,
-                            modality,
-                            subject,
-                            index,
-                            len(subjects),
-                            cards,
-                            pages,
-                        )
-            distinct_count = conn.execute(
-                "SELECT COUNT(*) FROM cvc_offerings_staging WHERE term_id = ?",
-                (db.get_term_id_by_code(conn, term.code),),
-            ).fetchone()[0]
-            log.info(
-                "Term %s: %d distinct offerings (%d upserts across overlapping searches)",
-                term.code, distinct_count, term_total,
-            )
+    totals = _stage_live_offerings(conn, terms, subjects, lookups, workers)
+    for term, term_id in zip(terms, term_ids):
+        distinct_count = conn.execute(
+            "SELECT COUNT(*) FROM cvc_offerings_staging WHERE term_id = ?", (term_id,)
+        ).fetchone()[0]
+        log.info("Term %s: %d distinct offerings", term.code, distinct_count)
     _validate_staged_offerings(
         conn,
         source="cvc",
@@ -622,6 +676,7 @@ def ingest_terms(
     fixture_path: Path | None = None,
     subjects: list[str] | None = None,
     allow_small_refresh: bool = False,
+    workers: int = DEFAULT_WORKERS,
 ) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -650,6 +705,7 @@ def ingest_terms(
                 selected_subjects,
                 lookups,
                 allow_small_refresh=allow_small_refresh,
+                workers=workers,
             )
         log.info("Totals: %s", totals)
     finally:
@@ -664,7 +720,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--subjects",
         default="",
-        help="Comma-separated subject prefixes (default: all in DB)",
+        help="Comma-separated subject prefixes (default: articulated prefixes in DB)",
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help="Concurrent CVC searches; all share one request rate limit (default: %(default)s)",
     )
     p.add_argument(
         "--allow-small-refresh",
@@ -691,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         fixture_path=Path(args.fixture) if args.fixture else None,
         subjects=subjects,
         allow_small_refresh=args.allow_small_refresh,
+        workers=args.workers,
     )
     return 0
 

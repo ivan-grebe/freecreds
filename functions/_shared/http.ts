@@ -62,6 +62,12 @@ interface StringParamOptions {
   description: string;
 }
 
+export const UNIVERSITY_PARAM: StringParamOptions = {
+  maxLength: 16,
+  pattern: /^[A-Z0-9]+$/,
+  description: "an institution code such as CSUFULL",
+};
+
 export function requireStringParam(
   url: URL,
   name: string,

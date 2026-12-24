@@ -1,8 +1,15 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
+import { createWriteStream, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  byteLength,
+  clean,
+  closeStream,
+  prepareOutputDir,
+  resolveDumpPaths,
+  runSqlite,
+  writeLine,
+} from "./d1-dump-helpers.mjs";
 
 const MAX_PART_BYTES = Number(process.env.D1_IMPORT_PART_BYTES || 4_000_000_000);
 const MAX_PART_INSERTS = Number(process.env.D1_IMPORT_PART_INSERTS || 250_000);
@@ -112,18 +119,7 @@ const EXPORTS = [
 ];
 
 const [inputArg = "data/assist.db", outputArg = "d1_import"] = process.argv.slice(2);
-const inputPath = resolve(inputArg);
-const outputDir = resolve(outputArg.replace(/\.sql$/i, ""));
-const manifestPath = join(outputDir, "manifest.json");
-
-if (!existsSync(inputPath)) {
-  console.error(`SQLite database not found: ${inputPath}`);
-  process.exit(1);
-}
-
-function clean(column) {
-  return `replace(replace(replace(${column}, char(9), ' '), char(10), ' '), char(13), ' ')`;
-}
+const { inputPath, outputDir, manifestPath } = resolveDumpPaths(inputArg, outputArg);
 
 function exportScript() {
   const commands = [
@@ -137,56 +133,12 @@ function exportScript() {
   return `${commands.join("\n")}\n`;
 }
 
-function byteLength(line) {
-  return Buffer.byteLength(`${line}\n`, "utf8");
-}
-
-function writeLine(stream, line) {
-  return new Promise((resolveWrite) => {
-    if (stream.write(`${line}\n`)) {
-      resolveWrite();
-    } else {
-      stream.once("drain", resolveWrite);
-    }
-  });
-}
-
 function isInsert(line) {
   return /^INSERT INTO "?[A-Za-z_][A-Za-z0-9_]*"?\s+VALUES/i.test(line.trim());
 }
 
-async function closePart(part) {
-  if (!part) return;
-  part.stream.end();
-  await new Promise((resolveFinish) => part.stream.on("finish", resolveFinish));
-}
-
 async function main() {
-  mkdirSync(outputDir, { recursive: true });
-
-  const sqlite = spawn("sqlite3", [inputPath], {
-    stdio: ["pipe", "pipe", "pipe"],
-    shell: process.platform === "win32",
-  });
-
-  sqlite.on("error", (err) => {
-    console.error(
-      "Failed to run sqlite3. Install the SQLite CLI, then rerun this script.",
-    );
-    console.error(err.message);
-    process.exit(1);
-  });
-
-  sqlite.stdin.end(exportScript());
-
-  let stderr = "";
-  sqlite.stderr.setEncoding("utf8");
-  sqlite.stderr.on("data", (chunk) => {
-    stderr += chunk;
-  });
-  const closePromise = new Promise((resolveClose) => {
-    sqlite.once("close", resolveClose);
-  });
+  prepareOutputDir(outputDir);
 
   const parts = [];
   let insertCount = 0;
@@ -221,11 +173,7 @@ async function main() {
 
   let part = await openPart();
 
-  const lines = createInterface({
-    input: sqlite.stdout,
-    crlfDelay: Infinity,
-  });
-
+  const { lines, exitOnFailure } = runSqlite(inputPath, exportScript());
   for await (const line of lines) {
     if (!isInsert(line)) {
       continue;
@@ -238,7 +186,7 @@ async function main() {
       && currentPart.inserts > 0
     ) {
       parts.at(-1).bytes = part.bytes;
-      await closePart(part);
+      await closeStream(part.stream);
       part = await openPart();
     }
 
@@ -252,15 +200,9 @@ async function main() {
     }
   }
 
-  const exitCode = await closePromise;
-
   parts.at(-1).bytes = part.bytes;
-  await closePart(part);
-
-  if (exitCode !== 0) {
-    console.error(stderr || "sqlite3 export failed");
-    process.exit(typeof exitCode === "number" ? exitCode : 1);
-  }
+  await closeStream(part.stream);
+  await exitOnFailure();
 
   writeFileSync(
     manifestPath,

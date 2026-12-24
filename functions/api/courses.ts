@@ -7,13 +7,8 @@ import {
   type Env,
   json,
   requireStringParam,
+  UNIVERSITY_PARAM,
 } from "../_shared/http";
-
-const UNIVERSITY_PARAM = {
-  maxLength: 16,
-  pattern: /^[A-Z0-9]+$/,
-  description: "an institution code such as CSUFULL",
-};
 
 const COURSE_LIST_CACHE_SECONDS = 60 * 60 * 24;
 

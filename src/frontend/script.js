@@ -250,7 +250,7 @@ async function runSearch() {
   let data;
   try {
     res = await fetch(`/api/reverse?${params.toString()}`, { signal: controller.signal });
-    data = await res.json();
+    data = res.ok ? await res.json() : await res.json().catch(() => ({}));
   } catch (error) {
     if (error?.name === "AbortError") return;
     if (searchRequestController !== controller) return;
@@ -265,7 +265,7 @@ async function runSearch() {
   output.removeAttribute("aria-busy");
   if (!res.ok) {
     searchStatus.textContent = "Search failed. Review the error below.";
-    const err = el("div", { class: "error" }, data.error || data.detail || "Error");
+    const err = el("div", { class: "error" }, data.error || data.detail || `Server error (HTTP ${res.status}). Please try again later.`);
     output.replaceChildren();
     output.appendChild(err);
     if (data.did_you_mean && data.did_you_mean.length) {
