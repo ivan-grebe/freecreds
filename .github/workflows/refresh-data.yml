@@ -56,7 +56,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
 
       - name: Set up Node
@@ -67,26 +67,9 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y sqlite3
-          python -m pip install --upgrade pip
+          command -v sqlite3 >/dev/null || (sudo apt-get update && sudo apt-get install -y sqlite3)
           python -m pip install -c requirements-dev.lock -e .
           npm ci
-
-      - name: Verify Cloudflare D1 import access
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        shell: bash
-        run: |
-          printf '%s\n' \
-            'CREATE TABLE IF NOT EXISTS _refresh_auth_check (id INTEGER PRIMARY KEY);' \
-            'DROP TABLE _refresh_auth_check;' \
-            > d1_auth_check.sql
-          npx wrangler d1 execute "$D1_DATABASE_NAME" \
-            --remote \
-            --file d1_auth_check.sql \
-            --yes
 
       - name: Record ingest job
         env:
@@ -100,12 +83,6 @@ jobs:
           printf "INSERT OR IGNORE INTO ingest_jobs (id, kind, status, requested_by, started_at) VALUES ('%s', '%s', 'dispatched', 'github-actions', '%s');\n" "$JOB_ID" "$JOB_KIND" "$NOW" > job_started.sql
           npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file job_started.sql --yes
 
-      - name: Reset local SQLite workspace
-        shell: bash
-        run: |
-          mkdir -p data
-          rm -f data/assist.db data/assist.db-wal data/assist.db-shm data/assist.db-journal
-
       - name: Determine CVC terms
         id: terms
         shell: bash
@@ -118,7 +95,7 @@ jobs:
           )"
           echo "codes=$TERMS" >> "$GITHUB_OUTPUT"
 
-      # Preserve IDs and existing CVC rows across ASSIST imports; CVC runs use reverse_index for prefixes.
+      # Preserve institution/course IDs and existing CVC rows across refreshes; CVC also needs reverse_index to prune prefixes.
       - name: Export base tables from private D1
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -126,6 +103,7 @@ jobs:
           JOB_KIND: ${{ steps.refresh.outputs.kind }}
         shell: bash
         run: |
+          mkdir -p data
           python - <<'PY'
           from pathlib import Path
           from ingest import db
@@ -133,7 +111,6 @@ jobs:
           connection = db.connect(Path("data/assist.db"))
           try:
               db.init_db(connection)
-              connection.commit()
           finally:
               connection.close()
           PY
@@ -151,13 +128,6 @@ jobs:
             "${EXTRA_TABLES[@]}" \
             --no-schema
           sqlite3 data/assist.db < d1_base.sql
-
-      - name: Refresh ASSIST articulations
-        if: steps.refresh.outputs.kind == 'assist'
-        run: python -m ingest.ingester --all
-
-      - name: Seed upcoming terms
-        run: |
           python - <<'PY'
           from datetime import date
           from pathlib import Path
@@ -166,19 +136,16 @@ jobs:
 
           connection = db.connect(Path("data/assist.db"))
           try:
-              db.init_db(connection)
               for term in upcoming_terms(date.today(), count=4):
-                  db.upsert_term(
-                      connection,
-                      code=term.code,
-                      label=term.label,
-                      season=term.season,
-                      year=term.year,
-                  )
+                  db.upsert_term(connection, code=term.code, label=term.label, season=term.season, year=term.year)
               connection.commit()
           finally:
               connection.close()
           PY
+
+      - name: Refresh ASSIST articulations
+        if: steps.refresh.outputs.kind == 'assist'
+        run: python -m ingest.ingester --all
 
       - name: Import full ASSIST data into D1
         if: steps.refresh.outputs.kind == 'assist'

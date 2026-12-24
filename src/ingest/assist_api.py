@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 import httpx
@@ -42,7 +42,7 @@ class AssistClient:
     def close(self) -> None:
         self._client.close()
 
-    def __enter__(self) -> AssistClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -155,38 +155,3 @@ def institution_display_name(inst: dict[str, Any], year: int | None = None) -> s
         names = [name for name in names if (name.get("fromYear") or 0) <= year]
     latest = max(names, key=lambda name: name.get("fromYear") or 0, default={})
     return latest.get("name") or (inst.get("code") or "?").strip()
-
-
-def _smoke() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    with AssistClient() as c:
-        insts = c.get_institutions()
-        print(f"Got {len(insts)} institutions")
-        csuf = find_institution_by_code(insts, "CSUFULL")
-        print("CSUF record:")
-        print(f"  id={csuf['id']} code={csuf['code']!r}")
-        print(f"  name={institution_display_name(csuf)}")
-        print(f"  category={csuf.get('category')} termType={csuf.get('termType')}")
-
-        year_id = latest_academic_year_id(c, csuf["id"])
-        print(f"Inferred latest academic year ID: {year_id}")
-
-        ccs = c.get_agreements_from(csuf["id"])
-        active = [
-            e for e in ccs
-            if year_id in (e.get("sendingYearIds") or [])
-            and (e.get("receivingInstitution") or {}).get("isCommunityCollege")
-        ]
-        print(f"CCCs with current agreements to CSUF: {len(active)}")
-
-        if active:
-            sample_cc = active[0]["receivingInstitution"]
-            print(f"  example: {sample_cc['code'].strip()} (id={sample_cc['id']})")
-            keys = c.list_agreement_keys(csuf["id"], sample_cc["id"], year_id)
-            reports = keys.get("allReports") or keys.get("reports") or []
-            all_dep = next((r for r in reports if r.get("type") == "AllDepartments"), None)
-            print(f"  AllDepartments key: {all_dep['key'] if all_dep else '(not found)'}")
-
-
-if __name__ == "__main__":
-    _smoke()

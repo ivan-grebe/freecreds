@@ -11,10 +11,11 @@ import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from itertools import product
 from pathlib import Path
+from typing import Self
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -188,7 +189,7 @@ class CVCClient:
     def close(self) -> None:
         self._client.close()
 
-    def __enter__(self) -> CVCClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -303,7 +304,7 @@ def write_offerings(
     term_id = db.get_term_id_by_code(conn, term.code)
     if term_id is None:
         raise ValueError(f"Term {term.code} not in DB — call ensure_term first")
-    fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    fetched_at = datetime.now(UTC).isoformat(timespec="seconds")
 
     if lookups is None:
         lookups = _load_offering_lookups(conn)
@@ -469,9 +470,7 @@ def ccc_subject_prefixes(conn: sqlite3.Connection) -> list[str]:
     return list(by_token.values())
 
 
-def _filter_available_terms(terms: list[Term], fixture_path: Path | None) -> list[Term]:
-    if fixture_path:
-        return terms
+def _filter_available_terms(terms: list[Term]) -> list[Term]:
     with CVCClient() as client:
         available_sessions = client.available_session_names()
     if available_sessions is None:
@@ -486,31 +485,6 @@ def _filter_available_terms(terms: list[Term], fixture_path: Path | None) -> lis
     if skipped:
         log.info("Skipping unavailable CVC sessions: %s", ", ".join(skipped))
     return available
-
-
-def _ingest_fixture(
-    conn: sqlite3.Connection,
-    fixture_path: Path,
-    terms: list[Term],
-    term_ids: list[int],
-    lookups: OfferingLookups,
-) -> dict[str, int]:
-    _prepare_offering_staging(conn)
-    log.info("Loading from fixture %s (treated as online_async)", fixture_path)
-    html = fixture_path.read_text(encoding="utf-8", errors="replace")
-    totals = _empty_write_counts()
-    for term in terms:
-        records = parse_search_html(html, term_code=term.code, modality="online_async").records
-        counts = write_offerings(conn, records, term, staging=True, lookups=lookups)
-        _add_write_counts(totals, counts)
-        log.info(
-            "Term %s (fixture): parsed %d cards, wrote %d",
-            term.code,
-            len(records),
-            counts["written"],
-        )
-    _publish_staged_offerings(conn, source="cvc", term_ids=term_ids)
-    return totals
 
 
 def _fetch_subject(
@@ -627,14 +601,13 @@ def _crawl_live_offerings(
 def ingest_terms(
     term_codes: list[str],
     db_path: Path = db.DEFAULT_DB_PATH,
-    fixture_path: Path | None = None,
     subjects: list[str] | None = None,
     allow_small_refresh: bool = False,
     workers: int = DEFAULT_WORKERS,
 ) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    terms = _filter_available_terms([parse_code(code) for code in term_codes], fixture_path)
+    terms = _filter_available_terms([parse_code(code) for code in term_codes])
     if not terms:
         log.info("None of the requested terms are currently available on CVC")
         return
@@ -644,23 +617,20 @@ def ingest_terms(
         term_ids = [ensure_term(conn, term) for term in terms]
         conn.commit()
         lookups = _load_offering_lookups(conn)
-        if fixture_path:
-            totals = _ingest_fixture(conn, fixture_path, terms, term_ids, lookups)
-        else:
-            selected_subjects = subjects if subjects is not None else ccc_subject_prefixes(conn)
-            if not selected_subjects:
-                log.error("No subjects to search — did you run the ASSIST ingester first?")
-                return
-            log.info("Searching %d CCC subject prefixes", len(selected_subjects))
-            totals = _crawl_live_offerings(
-                conn,
-                terms,
-                term_ids,
-                selected_subjects,
-                lookups,
-                allow_small_refresh=allow_small_refresh,
-                workers=workers,
-            )
+        selected_subjects = subjects if subjects is not None else ccc_subject_prefixes(conn)
+        if not selected_subjects:
+            log.error("No subjects to search — did you run the ASSIST ingester first?")
+            return
+        log.info("Searching %d CCC subject prefixes", len(selected_subjects))
+        totals = _crawl_live_offerings(
+            conn,
+            terms,
+            term_ids,
+            selected_subjects,
+            lookups,
+            allow_small_refresh=allow_small_refresh,
+            workers=workers,
+        )
         log.info("Totals: %s", totals)
     finally:
         conn.close()
@@ -670,7 +640,6 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--terms", default="", help="Comma-separated term codes, e.g. FA26,SP27")
     p.add_argument("--db", default=str(db.DEFAULT_DB_PATH))
-    p.add_argument("--fixture", default=None, help="Path to saved CVC search HTML (offline mode)")
     p.add_argument(
         "--subjects",
         default="",
@@ -704,7 +673,6 @@ def main(argv: list[str] | None = None) -> int:
     ingest_terms(
         codes,
         db_path=Path(args.db),
-        fixture_path=Path(args.fixture) if args.fixture else None,
         subjects=subjects,
         allow_small_refresh=args.allow_small_refresh,
         workers=args.workers,

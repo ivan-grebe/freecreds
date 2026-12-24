@@ -24,7 +24,7 @@ FreeCreds helps California students find community-college courses that articula
 
 ## Run locally
 
-Requirements: Python 3.10+, Node.js 22.13+, npm, and SQLite.
+Requirements: Python 3.12+, Node.js 22.13+, npm, and SQLite.
 
 ```bash
 git clone https://github.com/ivan-grebe/freecreds.git
