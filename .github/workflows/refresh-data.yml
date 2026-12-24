@@ -95,7 +95,7 @@ jobs:
           )"
           echo "codes=$TERMS" >> "$GITHUB_OUTPUT"
 
-      # Preserve institution/course IDs and existing CVC rows across refreshes; CVC also needs reverse_index to prune prefixes.
+      # Preserve institution/course IDs and existing CVC rows across refreshes; CVC-only runs skip courses.
       - name: Export base tables from private D1
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -115,14 +115,13 @@ jobs:
               connection.close()
           PY
           EXTRA_TABLES=()
-          if [[ "$JOB_KIND" == "cvc" ]]; then
-            EXTRA_TABLES=(--table reverse_index)
+          if [[ "$JOB_KIND" == "assist" ]]; then
+            EXTRA_TABLES=(--table courses)
           fi
           npx wrangler d1 export "$D1_DATABASE_NAME" \
             --remote \
             --output d1_base.sql \
             --table institutions \
-            --table courses \
             --table terms \
             --table class_offerings \
             "${EXTRA_TABLES[@]}" \

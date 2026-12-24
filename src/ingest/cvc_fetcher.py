@@ -1,25 +1,23 @@
-"""Fetch CVC offerings per subject; aborts before replacing data on HTTP errors or implausibly small crawls."""
+"""Fetch CVC offerings via wildcard/college-partitioned async crawl; aborts on errors or implausibly small crawls."""
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import re
 import sqlite3
 import sys
-import threading
 import time
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import partial
 from itertools import product
 from pathlib import Path
 from typing import Self
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, SoupStrainer
 
 from . import db
 from .cvc_college_map import lookup as cvc_code_for
@@ -29,18 +27,22 @@ log = logging.getLogger(__name__)
 
 CVC_BASE_URL = "https://search.cvc.edu"
 USER_AGENT = "FreeCreds/0.1 (+https://github.com/ivan-grebe/freecreds)"
-THROTTLE_S = 0.15  # shared by all workers
-MAX_THROTTLE_S = 1.2
+CVC_WILDCARD_SUBJECT = "*"
+CVC_RESULT_WINDOW_CAP = 1_000
+DEFAULT_CONCURRENCY = 12
+BACKOFF_BASE_S = 0.25
+MAX_THROTTLE_S = 1.5
 MAX_RETRY_AFTER_S = 60
-DEFAULT_WORKERS = 4
 CVC_MAX_RETRIES = 4
 CVC_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 MAX_PAGES_PER_QUERY = 1_000  # emergency ceiling if CVC omits its advertised final page
-CVC_HOME_UNIVERSITY_ID = "101"
 MIN_REFRESH_BASELINE = 100
 MIN_REFRESH_RATIO = 0.2
 MODALITIES = ("online_async", "online_sync")
 WRITE_COUNT_KEYS = ("written", "skipped_unknown_college", "skipped_missing_institution")
+
+_SEARCH_STRAINER = SoupStrainer(["div", "a"])
+_TITLE_TOKEN_RE = re.compile(r"^([A-Z][A-Z&/.]*)\s*([0-9]+[A-Z]*)(?=\s|$)")
 
 
 def _empty_write_counts() -> dict[str, int]:
@@ -77,17 +79,19 @@ class SearchPage:
 
 
 @dataclass
-class SubjectCrawl:
+class QueryCrawl:
     records: list[OfferingRecord]
     pages: int = 0
     no_matching_sessions: int = 0
+    hit_window_cap: bool = False
 
 
-_TITLE_TOKEN_RE = re.compile(r'^([A-Z][A-Z&/.]*)\s*([0-9]+[A-Z]*)(?=\s|$)')
-
-
-def _as_soup(html: str | BeautifulSoup) -> BeautifulSoup:
-    return html if isinstance(html, BeautifulSoup) else BeautifulSoup(html, "html.parser")
+def _as_soup(
+    html: str | BeautifulSoup, *, strainer: SoupStrainer | None = None
+) -> BeautifulSoup:
+    if isinstance(html, BeautifulSoup):
+        return html
+    return BeautifulSoup(html, "html.parser", parse_only=strainer)
 
 
 def parse_search_html(
@@ -96,7 +100,7 @@ def parse_search_html(
     term_code: str,
     modality: str,
 ) -> SearchPage:
-    cards = _as_soup(html).select("div.course.border-gray-400")
+    cards = _as_soup(html, strainer=_SEARCH_STRAINER).select("div.course.border-gray-400")
     result = SearchPage([], len(cards), 0, [])
     for card in cards:
         if "No upcoming sessions matching your filter" in card.get_text():
@@ -129,13 +133,13 @@ def parse_search_html(
 
 
 def has_next_page(html: str | BeautifulSoup) -> bool:
-    return _as_soup(html).select_one('a[rel~="next"]') is not None
+    return _as_soup(html, strainer=_SEARCH_STRAINER).select_one('a[rel~="next"]') is not None
 
 
 def advertised_last_page(html: str | BeautifulSoup) -> int | None:
     page_numbers = [
         int(value)
-        for link in _as_soup(html).select("a[href]")
+        for link in _as_soup(html, strainer=_SEARCH_STRAINER).select("a[href]")
         for value in parse_qs(urlsplit(str(link["href"])).query).get("page", [])
         if value.isdecimal()
     ]
@@ -150,24 +154,39 @@ def parse_session_names(html: str | BeautifulSoup) -> set[str]:
     }
 
 
-class _RateLimiter:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._interval = THROTTLE_S
+def parse_school_ids(html: str | BeautifulSoup) -> list[str]:
+    seen: set[str] = set()
+    school_ids: list[str] = []
+    for option in _as_soup(html).select('select[name="filter[target_school_ids][]"] option'):
+        value = str(option.get("value") or "").strip()
+        if value and value not in seen:
+            seen.add(value)
+            school_ids.append(value)
+    return school_ids
+
+
+class _AsyncRateController:
+    def __init__(self, concurrency: int = DEFAULT_CONCURRENCY) -> None:
+        self.semaphore = asyncio.Semaphore(max(1, concurrency))
+        self._lock = asyncio.Lock()
+        self._interval = 0.0
         self._next_request_at = 0.0
 
-    def wait(self) -> None:
-        # Sleeping with the lock held keeps queued workers behind a backoff.
-        with self._lock:
-            delay = self._next_request_at - time.monotonic()
+    async def wait(self) -> None:
+        # Holding the lock across sleep keeps queued tasks behind a shared 429 backoff.
+        async with self._lock:
+            now = time.monotonic()
+            delay = self._next_request_at - now
             if delay > 0:
-                time.sleep(delay)
-            self._next_request_at = time.monotonic() + self._interval
-            self._interval = max(THROTTLE_S, self._interval * 0.99)
+                await asyncio.sleep(delay)
+                now = time.monotonic()
+            if self._interval > 0:
+                self._next_request_at = now + self._interval
+                self._interval = 0.0 if self._interval < 0.02 else self._interval * 0.95
 
-    def back_off(self, delay: float) -> None:
-        with self._lock:
-            self._interval = min(MAX_THROTTLE_S, self._interval * 2)
+    async def back_off(self, delay: float) -> None:
+        async with self._lock:
+            self._interval = min(MAX_THROTTLE_S, max(BACKOFF_BASE_S, self._interval * 2))
             self._next_request_at = max(self._next_request_at, time.monotonic() + delay)
 
 
@@ -177,96 +196,100 @@ def _retry_after_seconds(response: httpx.Response) -> int:
 
 
 class CVCClient:
-    def __init__(self, base_url: str = CVC_BASE_URL):
+    def __init__(
+        self,
+        base_url: str = CVC_BASE_URL,
+        *,
+        concurrency: int = DEFAULT_CONCURRENCY,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.Client(
-            timeout=httpx.Timeout(connect=10.0, read=15.0, write=15.0, pool=5.0),
+        self._limiter = _AsyncRateController(concurrency)
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=20.0, write=15.0, pool=10.0),
             headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
             follow_redirects=True,
+            limits=httpx.Limits(
+                max_connections=concurrency + 4,
+                max_keepalive_connections=concurrency + 4,
+            ),
         )
-        self._limiter = _RateLimiter()
 
-    def close(self) -> None:
-        self._client.close()
+    async def close(self) -> None:
+        await self._client.aclose()
 
-    def __enter__(self) -> Self:
+    async def __aenter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
 
-    def available_session_names(self) -> set[str] | None:
-        """Returns None on discovery failure so callers keep requested terms instead of treating it as empty."""
-        self._limiter.wait()
+    async def discover_filters(self) -> tuple[set[str] | None, list[str]]:
+        """Returns (available_sessions_or_None, target_school_ids) from one discovery fetch."""
         params = [
             ("filter[search_type]", "open_search"),
-            ("filter[search_all_universities]", "false"),
-            ("filter[display_home_school]", "false"),
-            ("filter[university_id]", CVC_HOME_UNIVERSITY_ID),
-            ("filter[subject]", "math"),
+            ("filter[search_all_universities]", "true"),
+            ("filter[subject]", CVC_WILDCARD_SUBJECT),
         ]
         try:
-            response = self._client.get(f"{self.base_url}/search", params=params)
+            response = await self._get_with_retries(f"{self.base_url}/search", params=params, page=1)
         except httpx.HTTPError as exc:
-            log.warning("Could not discover CVC sessions: %s", exc)
-            return None
+            log.warning("Could not discover CVC filters: %s", exc)
+            return None, []
         if response.status_code >= 400:
-            log.warning("CVC session discovery returned HTTP %d", response.status_code)
-            return None
-        sessions = parse_session_names(response.text)
-        if not sessions:
+            log.warning("CVC filter discovery returned HTTP %d", response.status_code)
+            return None, []
+        soup = BeautifulSoup(response.text, "html.parser")
+        sessions = parse_session_names(soup) or None
+        if sessions is None:
             log.warning("CVC search page contained no session filters")
-            return None
-        return sessions
+        return sessions, parse_school_ids(soup)
 
-    def _get_with_retries(self, url: str, *, params: list[tuple[str, str]], page: int) -> httpx.Response:
+    async def _get_with_retries(
+        self, url: str, *, params: list[tuple[str, str]], page: int
+    ) -> httpx.Response:
         last_error: httpx.HTTPError | None = None
         for attempt in range(1, CVC_MAX_RETRIES + 1):
             delay = 2 ** (attempt - 1)
             rate_limited = False
-            self._limiter.wait()
-            try:
-                response = self._client.get(url, params=params)
-            except httpx.HTTPError as exc:
-                last_error = exc
-                detail = str(exc)
-            else:
-                if response.status_code not in CVC_RETRYABLE_STATUS_CODES:
-                    return response
-                detail = f"HTTP {response.status_code}"
-                if attempt == CVC_MAX_RETRIES:
-                    return response
-                rate_limited = response.status_code == 429
-                if rate_limited:
-                    delay = max(delay, _retry_after_seconds(response))
-            if attempt < CVC_MAX_RETRIES:
-                log.warning(
-                    "CVC request failed (page %d, attempt %d/%d): %s; retrying in %ds",
-                    page,
-                    attempt,
-                    CVC_MAX_RETRIES,
-                    detail,
-                    delay,
-                )
-                if rate_limited:
-                    self._limiter.back_off(delay)
+            async with self._limiter.semaphore:
+                await self._limiter.wait()
+                try:
+                    response = await self._client.get(url, params=params)
+                except httpx.HTTPError as exc:
+                    last_error = exc
+                    detail = str(exc)
                 else:
-                    time.sleep(delay)
+                    if response.status_code not in CVC_RETRYABLE_STATUS_CODES:
+                        return response
+                    detail = f"HTTP {response.status_code}"
+                    if attempt == CVC_MAX_RETRIES:
+                        return response
+                    rate_limited = response.status_code == 429
+                    if rate_limited:
+                        delay = max(delay, _retry_after_seconds(response))
+            log.warning(
+                "CVC request failed (page %d, attempt %d/%d): %s; retrying in %ds",
+                page, attempt, CVC_MAX_RETRIES, detail, delay,
+            )
+            if rate_limited:
+                await self._limiter.back_off(delay)
+            else:
+                await asyncio.sleep(delay)
         assert last_error is not None
         raise last_error
 
-    def search_html(
+    async def search_html(
         self,
         term: Term,
         modality_subtype: str,
-        subject: str,
+        subject: str = CVC_WILDCARD_SUBJECT,
         page: int = 1,
+        *,
+        school_id: str | None = None,
     ) -> str | None:
         params = [
             ("filter[search_type]", "open_search"),
-            ("filter[search_all_universities]", "false"),
-            ("filter[display_home_school]", "false"),
-            ("filter[university_id]", CVC_HOME_UNIVERSITY_ID),
+            ("filter[search_all_universities]", "true"),
             ("filter[session_names][]", term.label),
             ("filter[delivery_method_subtypes][]", modality_subtype),
             # CVC defaults hide started classes and restrict enrollment eligibility.
@@ -276,9 +299,11 @@ class CVCClient:
             ("filter[subject]", subject.lower()),
             ("page", str(page)),
         ]
+        if school_id is not None:
+            params.append(("filter[target_school_ids][]", school_id))
         url = f"{self.base_url}/search"
         try:
-            resp = self._get_with_retries(url, params=params, page=page)
+            resp = await self._get_with_retries(url, params=params, page=page)
         except httpx.HTTPError as e:
             log.warning("CVC HTTP error (page %d): %s", page, e)
             return None
@@ -324,19 +349,10 @@ def write_offerings(
         prefix = rec.prefix.strip().upper()
         number = rec.number.strip().upper()
         course_id = lookups.courses_by_key.get((institution_id, prefix, number))
-        payload.append(
-            (
-                institution_id,
-                course_id,
-                prefix,
-                number,
-                term_id,
-                rec.modality,
-                source,
-                rec.source_ref,
-                fetched_at,
-            )
-        )
+        payload.append((
+            institution_id, course_id, prefix, number, term_id,
+            rec.modality, source, rec.source_ref, fetched_at,
+        ))
         counts["written"] += 1
 
     if staging:
@@ -450,152 +466,203 @@ def ensure_term(conn: sqlite3.Connection, term: Term) -> int:
     )
 
 
-def ccc_subject_prefixes(conn: sqlite3.Connection) -> list[str]:
-    """Return articulated CCC prefixes, or all CCC prefixes when reverse_index is empty."""
-    rows = conn.execute(
-        """SELECT DISTINCT UPPER(c.prefix) AS p
-           FROM courses c
-           JOIN institutions i ON i.id = c.institution_id
-           WHERE i.category = 'CCC'
-             AND (c.id IN (SELECT sending_course_id FROM reverse_index)
-                  OR NOT EXISTS (SELECT 1 FROM reverse_index))
-           ORDER BY p"""
-    ).fetchall()
-    by_token: dict[str, str] = {}
-    for (prefix,) in rows:
-        # CVC ignores punctuation in filter[subject]: "AH" and "AH-" match the same cards.
-        token = re.sub(r"[^a-z0-9]+", " ", (prefix or "").lower()).strip()
-        if token:
-            by_token.setdefault(token, prefix)
-    return list(by_token.values())
+def _query_label(subject: str, school_id: str | None) -> str:
+    return f"school={school_id}" if school_id is not None else f"subject={subject}"
 
 
-def _filter_available_terms(terms: list[Term]) -> list[Term]:
-    with CVCClient() as client:
-        available_sessions = client.available_session_names()
-    if available_sessions is None:
-        return terms
-    skipped = [term.label for term in terms if term.label not in available_sessions]
-    available = [term for term in terms if term.label in available_sessions]
-    log.info(
-        "CVC currently advertises %d sessions: %s",
-        len(available_sessions),
-        ", ".join(sorted(available_sessions)),
-    )
-    if skipped:
-        log.info("Skipping unavailable CVC sessions: %s", ", ".join(skipped))
-    return available
-
-
-def _fetch_subject(
+async def _fetch_page(
     client: CVCClient,
     term: Term,
     modality: str,
     subject: str,
-    stop: threading.Event,
-) -> SubjectCrawl:
-    """Runs on worker threads; must not touch SQLite."""
-    crawl = SubjectCrawl([])
-    last_page = 0
-    for page in range(1, MAX_PAGES_PER_QUERY + 1):
-        if stop.is_set():
-            return crawl
-        html = client.search_html(term, modality, subject, page=page)
-        if html is None:
+    page: int,
+    *,
+    school_id: str | None = None,
+) -> tuple[SearchPage, BeautifulSoup]:
+    label = _query_label(subject, school_id)
+    html = await client.search_html(term, modality, subject, page=page, school_id=school_id)
+    if html is None:
+        raise RuntimeError(
+            f"CVC refresh incomplete at {term.code}/{modality} {label} page={page}; "
+            "existing offerings were preserved"
+        )
+    soup = BeautifulSoup(html, "html.parser", parse_only=_SEARCH_STRAINER)
+    parsed = parse_search_html(soup, term_code=term.code, modality=modality)
+    if parsed.unparseable:
+        log.warning(
+            "Skipping %d/%d unrecognized CVC cards at %s/%s %s page=%d: %s",
+            len(parsed.unparseable), parsed.card_count, term.code, modality, label, page,
+            "; ".join(parsed.unparseable[:3]),
+        )
+    return parsed, soup
+
+
+def _append_page(crawl: QueryCrawl, parsed: SearchPage) -> None:
+    crawl.records.extend(parsed.records)
+    crawl.pages += 1
+    crawl.no_matching_sessions += parsed.no_matching_sessions
+
+
+async def _crawl_query(
+    client: CVCClient,
+    term: Term,
+    modality: str,
+    subject: str = CVC_WILDCARD_SUBJECT,
+    *,
+    school_id: str | None = None,
+    stop_on_cap: bool = False,
+) -> QueryCrawl:
+    crawl = QueryCrawl([])
+    first_parsed, first_soup = await _fetch_page(
+        client, term, modality, subject, 1, school_id=school_id
+    )
+    if first_parsed.card_count == 0:
+        return crawl
+
+    last_page = advertised_last_page(first_soup) or 1
+    if stop_on_cap and last_page >= CVC_RESULT_WINDOW_CAP:
+        return QueryCrawl([], pages=1, hit_window_cap=True)
+
+    _append_page(crawl, first_parsed)
+    if not has_next_page(first_soup):
+        return crawl
+
+    target_last = min(last_page, MAX_PAGES_PER_QUERY)
+    last_soup = first_soup
+    if target_last >= 2:
+        rest = await asyncio.gather(*(
+            _fetch_page(client, term, modality, subject, page, school_id=school_id)
+            for page in range(2, target_last + 1)
+        ))
+        for parsed, soup in rest:
+            if parsed.card_count == 0:
+                return crawl
+            _append_page(crawl, parsed)
+            last_soup = soup
+
+    page = target_last
+    while has_next_page(last_soup):
+        page += 1
+        if page > MAX_PAGES_PER_QUERY:
+            label = _query_label(subject, school_id)
             raise RuntimeError(
-                "CVC refresh incomplete at "
-                f"{term.code}/{modality} subject={subject} page={page}; "
+                f"CVC refresh hit the pagination safety cap at {term.code}/{modality} {label}; "
                 "existing offerings were preserved"
             )
-        soup = BeautifulSoup(html, "html.parser")
-        parsed = parse_search_html(soup, term_code=term.code, modality=modality)
+        parsed, last_soup = await _fetch_page(
+            client, term, modality, subject, page, school_id=school_id
+        )
         if parsed.card_count == 0:
             return crawl
-        if parsed.unparseable:
-            log.warning(
-                "Skipping %d/%d unrecognized CVC cards at %s/%s subject=%s page=%d: %s",
-                len(parsed.unparseable), parsed.card_count, term.code, modality, subject, page,
-                "; ".join(parsed.unparseable[:3]),
-            )
-        crawl.records.extend(parsed.records)
-        crawl.pages += 1
-        crawl.no_matching_sessions += parsed.no_matching_sessions
-        last_page = max(last_page, advertised_last_page(soup) or 0)
-        if page == last_page or not has_next_page(soup):
-            return crawl
-    raise RuntimeError(
-        "CVC refresh hit the pagination safety cap at "
-        f"{term.code}/{modality} subject={subject}; "
-        "existing offerings were preserved"
-    )
+        _append_page(crawl, parsed)
+    return crawl
 
 
-def _stage_live_offerings(
-    conn: sqlite3.Connection,
-    terms: list[Term],
-    subjects: list[str],
-    lookups: OfferingLookups,
-    workers: int,
-) -> dict[str, int]:
-    totals = _empty_write_counts()
-    stop = threading.Event()
-    with CVCClient() as client:
-        pool = ThreadPoolExecutor(max_workers=workers)
-        try:
-            for term, modality in product(terms, MODALITIES):
-                fetch = partial(_fetch_subject, client, term, modality, stop=stop)
-                # map() yields in subject order, keeping overlapping upserts deterministic.
-                for index, (subject, crawl) in enumerate(
-                    zip(subjects, pool.map(fetch, subjects)), start=1
-                ):
-                    counts = write_offerings(
-                        conn, crawl.records, term, staging=True, lookups=lookups
-                    )
-                    _add_write_counts(totals, counts)
-                    if crawl.pages:
-                        log.info(
-                            "  %s/%s subj=%s [%d/%d]: %d offerings, "
-                            "%d without matching sessions, %d upserts (%d pages)",
-                            term.code, modality, subject, index, len(subjects),
-                            len(crawl.records), crawl.no_matching_sessions,
-                            counts["written"], crawl.pages,
-                        )
-        finally:
-            stop.set()
-            pool.shutdown(cancel_futures=True)
-    return totals
-
-
-def _crawl_live_offerings(
-    conn: sqlite3.Connection,
-    terms: list[Term],
-    term_ids: list[int],
-    subjects: list[str],
-    lookups: OfferingLookups,
+async def _crawl_pair(
+    client: CVCClient,
+    term: Term,
+    modality: str,
     *,
-    allow_small_refresh: bool = False,
-    workers: int = DEFAULT_WORKERS,
-) -> dict[str, int]:
-    _prepare_offering_staging(conn)
+    school_ids: list[str],
+    subjects: list[str] | None,
+) -> QueryCrawl:
+    if subjects is not None:
+        crawls = await asyncio.gather(*(
+            _crawl_query(client, term, modality, subject) for subject in subjects
+        ))
+        return _merge_crawls(crawls)
+
+    wildcard = await _crawl_query(client, term, modality, CVC_WILDCARD_SUBJECT, stop_on_cap=True)
+    if not wildcard.hit_window_cap:
+        return wildcard
+    if not school_ids:
+        raise RuntimeError(
+            f"CVC {term.code}/{modality} hit the {CVC_RESULT_WINDOW_CAP}-page cap with no schools "
+            "discovered; existing offerings were preserved"
+        )
     log.info(
-        "Estimated minimum runtime: %.1f min with %d workers (pagination extends this)",
-        THROTTLE_S * len(MODALITIES) * len(subjects) * len(terms) / 60.0,
-        workers,
+        "%s/%s hit %d-page cap; partitioning across %d colleges",
+        term.code, modality, CVC_RESULT_WINDOW_CAP, len(school_ids),
     )
-    totals = _stage_live_offerings(conn, terms, subjects, lookups, workers)
-    for term, term_id in zip(terms, term_ids):
-        distinct_count = conn.execute(
-            "SELECT COUNT(*) FROM cvc_offerings_staging WHERE term_id = ?", (term_id,)
-        ).fetchone()[0]
-        log.info("Term %s: %d distinct offerings", term.code, distinct_count)
-    _validate_staged_offerings(
-        conn,
-        source="cvc",
-        term_ids=term_ids,
-        allow_small_refresh=allow_small_refresh,
-    )
-    _publish_staged_offerings(conn, source="cvc", term_ids=term_ids)
-    return totals
+    crawls = await asyncio.gather(*(
+        _crawl_query(client, term, modality, CVC_WILDCARD_SUBJECT, school_id=school_id)
+        for school_id in school_ids
+    ))
+    return _merge_crawls(crawls)
+
+
+def _merge_crawls(crawls: Iterable[QueryCrawl]) -> QueryCrawl:
+    merged = QueryCrawl([])
+    for crawl in crawls:
+        merged.records.extend(crawl.records)
+        merged.pages += crawl.pages
+        merged.no_matching_sessions += crawl.no_matching_sessions
+    return merged
+
+
+async def _ingest_terms_async(
+    term_codes: list[str],
+    db_path: Path,
+    subjects: list[str] | None,
+    allow_small_refresh: bool,
+    concurrency: int,
+) -> None:
+    requested = [parse_code(code) for code in term_codes]
+    async with CVCClient(concurrency=concurrency) as client:
+        available_sessions, school_ids = await client.discover_filters()
+        if available_sessions is not None:
+            skipped = [t.label for t in requested if t.label not in available_sessions]
+            terms = [t for t in requested if t.label in available_sessions]
+            log.info(
+                "CVC advertises %d sessions (%s) and %d colleges",
+                len(available_sessions), ", ".join(sorted(available_sessions)), len(school_ids),
+            )
+            if skipped:
+                log.info("Skipping unavailable CVC sessions: %s", ", ".join(skipped))
+        else:
+            terms = requested
+        if not terms:
+            log.info("None of the requested terms are currently available on CVC")
+            return
+
+        conn = db.connect(db_path)
+        try:
+            db.init_db(conn)
+            term_ids = [ensure_term(conn, term) for term in terms]
+            conn.commit()
+            lookups = _load_offering_lookups(conn)
+            _prepare_offering_staging(conn)
+            totals = _empty_write_counts()
+            started_at = time.monotonic()
+
+            for term, modality in product(terms, MODALITIES):
+                pair_started = time.monotonic()
+                crawl = await _crawl_pair(
+                    client, term, modality, school_ids=school_ids, subjects=subjects
+                )
+                counts = write_offerings(
+                    conn, crawl.records, term, staging=True, lookups=lookups
+                )
+                _add_write_counts(totals, counts)
+                log.info(
+                    "  %s/%s: %d pages, %d offerings (%d without sessions), %d upserts in %.1fs",
+                    term.code, modality, crawl.pages, len(crawl.records),
+                    crawl.no_matching_sessions, counts["written"], time.monotonic() - pair_started,
+                )
+
+            for term, term_id in zip(terms, term_ids):
+                distinct_count = conn.execute(
+                    "SELECT COUNT(*) FROM cvc_offerings_staging WHERE term_id = ?", (term_id,)
+                ).fetchone()[0]
+                log.info("Term %s: %d distinct offerings", term.code, distinct_count)
+
+            _validate_staged_offerings(
+                conn, source="cvc", term_ids=term_ids, allow_small_refresh=allow_small_refresh
+            )
+            _publish_staged_offerings(conn, source="cvc", term_ids=term_ids)
+            log.info("Totals in %.1fs: %s", time.monotonic() - started_at, totals)
+        finally:
+            conn.close()
 
 
 def ingest_terms(
@@ -603,37 +670,13 @@ def ingest_terms(
     db_path: Path = db.DEFAULT_DB_PATH,
     subjects: list[str] | None = None,
     allow_small_refresh: bool = False,
-    workers: int = DEFAULT_WORKERS,
+    concurrency: int = DEFAULT_CONCURRENCY,
 ) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    terms = _filter_available_terms([parse_code(code) for code in term_codes])
-    if not terms:
-        log.info("None of the requested terms are currently available on CVC")
-        return
-    conn = db.connect(db_path)
-    try:
-        db.init_db(conn)
-        term_ids = [ensure_term(conn, term) for term in terms]
-        conn.commit()
-        lookups = _load_offering_lookups(conn)
-        selected_subjects = subjects if subjects is not None else ccc_subject_prefixes(conn)
-        if not selected_subjects:
-            log.error("No subjects to search — did you run the ASSIST ingester first?")
-            return
-        log.info("Searching %d CCC subject prefixes", len(selected_subjects))
-        totals = _crawl_live_offerings(
-            conn,
-            terms,
-            term_ids,
-            selected_subjects,
-            lookups,
-            allow_small_refresh=allow_small_refresh,
-            workers=workers,
-        )
-        log.info("Totals: %s", totals)
-    finally:
-        conn.close()
+    asyncio.run(
+        _ingest_terms_async(term_codes, db_path, subjects, allow_small_refresh, concurrency)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -643,13 +686,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--subjects",
         default="",
-        help="Comma-separated subject prefixes (default: articulated prefixes in DB)",
+        help="Optional comma-separated subject prefixes (default: wildcard crawl with college partitioning)",
     )
     p.add_argument(
-        "--workers",
+        "--concurrency",
         type=int,
-        default=DEFAULT_WORKERS,
-        help="Concurrent CVC searches; all share one request rate limit (default: %(default)s)",
+        default=DEFAULT_CONCURRENCY,
+        help="Max concurrent CVC requests (default: %(default)s)",
     )
     p.add_argument(
         "--allow-small-refresh",
@@ -675,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         db_path=Path(args.db),
         subjects=subjects,
         allow_small_refresh=args.allow_small_refresh,
-        workers=args.workers,
+        concurrency=args.concurrency,
     )
     return 0
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
-import threading
 from pathlib import Path
 
 import httpx
@@ -9,12 +9,12 @@ import pytest
 
 from ingest import cvc_fetcher, db
 from ingest.cvc_fetcher import (
-    CVC_HOME_UNIVERSITY_ID,
     CVCClient,
     OfferingRecord,
     advertised_last_page,
     ensure_term,
     has_next_page,
+    parse_school_ids,
     parse_search_html,
     parse_session_names,
     write_offerings,
@@ -82,19 +82,25 @@ def _seed_db_with_offering(tmp_path: Path, terms: list[str] | None = None) -> Pa
     return db_path
 
 
-def _make_client_cls(search_fn):
+def _make_client_cls(search_fn, *, schools: list[str] | None = None):
     class StubClient:
-        def __enter__(self):
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *_args):
+        async def __aexit__(self, *_args):
             return None
 
-        def available_session_names(self):
-            return {"Fall 2026"}
+        async def discover_filters(self):
+            return {"Fall 2026"}, list(schools or [])
 
-        def search_html(self, term, modality, subject, page=1):
-            return search_fn(term, modality, subject, page)
+        async def search_html(self, term, modality, subject="*", page=1, *, school_id=None):
+            result = search_fn(term, modality, subject, page, school_id)
+            if asyncio.iscoroutine(result):
+                return await result
+            return result
 
     return StubClient
 
@@ -133,21 +139,30 @@ def test_parse_punctuated_subjects_and_full_course_suffixes(code, prefix, number
     assert page.unparseable == []
 
 
-def test_pagination_and_session_name_parsing():
+def test_pagination_session_and_school_parsing():
     assert has_next_page('<a href="/search?page=2" rel="next">Next</a>')
     assert not has_next_page('<span class="page next disabled">Next</span>')
     assert advertised_last_page('<a href="/search?page=2" rel="next">2</a> <a href="/search?page=493">493</a>') == 493
     assert advertised_last_page("<html></html>") is None
-    session_html = """
+    filter_html = """
     <input name="filter[session_names][]" value="Spring 2026" type="checkbox">
     <input type="checkbox" value="Summer 2026" name="filter[session_names][]">
-    <input name="other" value="Fall 2099">
+    <select name="filter[target_school_ids][]">
+      <option value="">Any Institution</option>
+      <option value="47">Allan Hancock</option>
+      <option value="101">Santa Monica</option>
+      <option value="47">Allan Hancock</option>
+    </select>
     """
-    assert parse_session_names(session_html) == {"Spring 2026", "Summer 2026"}
+    assert parse_session_names(filter_html) == {"Spring 2026", "Summer 2026"}
+    assert parse_school_ids(filter_html) == ["47", "101"]
 
 
-def test_search_html_sends_home_context_and_retries_transient_errors(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(cvc_fetcher.time, "sleep", lambda _seconds: None)
+def test_search_html_sends_all_universities_filter_and_retries(monkeypatch: pytest.MonkeyPatch):
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(cvc_fetcher.asyncio, "sleep", no_sleep)
     seen_params = []
 
     def respond(request: httpx.Request):
@@ -156,24 +171,28 @@ def test_search_html_sends_home_context_and_retries_transient_errors(monkeypatch
             raise httpx.ReadTimeout("timed out")
         return httpx.Response(200, text="<html></html>")
 
-    client = CVCClient()
-    client._client = httpx.Client(transport=httpx.MockTransport(respond))
+    async def run():
+        async with CVCClient() as client:
+            await client._client.aclose()
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+            return await client.search_html(parse_code("FA26"), "online_async", "*", page=3, school_id="101")
 
-    assert client.search_html(parse_code("FA26"), "online_async", "MATH", page=3) == "<html></html>"
+    assert asyncio.run(run()) == "<html></html>"
     assert len(seen_params) == 2
-    assert ("filter[university_id]", CVC_HOME_UNIVERSITY_ID) in seen_params[-1]
-    assert ("filter[subject]", "math") in seen_params[-1]
-    assert ("filter[search_all_universities]", "false") in seen_params[-1]
-    assert ("filter[display_home_school]", "false") in seen_params[-1]
+    assert ("filter[search_all_universities]", "true") in seen_params[-1]
+    assert ("filter[subject]", "*") in seen_params[-1]
+    assert ("filter[target_school_ids][]", "101") in seen_params[-1]
     assert ("page", "3") in seen_params[-1]
 
 
-def test_rate_limit_backoff_delays_and_slows_all_requests(monkeypatch: pytest.MonkeyPatch):
+def test_rate_limit_backoff_delays_and_slows_requests(monkeypatch: pytest.MonkeyPatch):
     now = [100.0]
+
+    async def fake_sleep(seconds):
+        now[0] += seconds
+
     monkeypatch.setattr(cvc_fetcher.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(
-        cvc_fetcher.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
-    )
+    monkeypatch.setattr(cvc_fetcher.asyncio, "sleep", fake_sleep)
     sent_at = []
 
     def respond(_request):
@@ -182,13 +201,16 @@ def test_rate_limit_backoff_delays_and_slows_all_requests(monkeypatch: pytest.Mo
             return httpx.Response(429, headers={"Retry-After": "7"})
         return httpx.Response(200, text="<html></html>")
 
-    client = CVCClient()
-    client._client = httpx.Client(transport=httpx.MockTransport(respond))
-    for subject in ["MATH", "ENGL"]:
-        assert client.search_html(parse_code("FA26"), "online_async", subject) is not None
+    async def run():
+        async with CVCClient(concurrency=1) as client:
+            await client._client.aclose()
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+            for page in (1, 2):
+                assert await client.search_html(parse_code("FA26"), "online_async", page=page) is not None
 
+    asyncio.run(run())
     assert sent_at[1] - sent_at[0] == pytest.approx(7)
-    assert sent_at[2] - sent_at[1] == pytest.approx(2 * cvc_fetcher.THROTTLE_S)
+    assert sent_at[2] - sent_at[1] == pytest.approx(cvc_fetcher.BACKOFF_BASE_S)
 
 
 def test_write_offerings_upserts_idempotently_and_tracks_skipped_colleges():
@@ -210,13 +232,87 @@ def test_write_offerings_upserts_idempotently_and_tracks_skipped_colleges():
     assert conn.execute("SELECT COUNT(*) FROM class_offerings").fetchone()[0] == 1
 
 
+def test_wildcard_partitions_by_college_when_hitting_window_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = _seed_db_with_offering(tmp_path)
+    calls = []
+
+    def search(_term, modality, subject, page, school_id):
+        calls.append((modality, subject, page, school_id))
+        if modality == "online_sync":
+            return CARD_HTML.replace("/courses/", "/courses/sync-")
+        if school_id is None:
+            return CARD_HTML + '<a href="/search?page=2" rel="next">2</a><a href="/search?page=1000">1000</a>'
+        return CARD_HTML.replace("/courses/", f"/courses/school-{school_id}-")
+
+    monkeypatch.setattr(cvc_fetcher, "CVCClient", _make_client_cls(search, schools=["47", "101"]))
+    cvc_fetcher.ingest_terms(["FA26"], db_path=db_path)
+
+    assert ("online_async", "*", 1, None) in calls
+    assert ("online_async", "*", 2, None) not in calls
+    assert ("online_async", "*", 1, "47") in calls
+    assert ("online_async", "*", 1, "101") in calls
+    assert ("online_sync", "*", 1, None) in calls
+    assert ("online_sync", "*", 1, "47") not in calls
+
+    conn = db.connect(db_path)
+    refs = {row[0] for row in conn.execute("SELECT source_ref FROM class_offerings")}
+    conn.close()
+    assert refs == {
+        "https://search.cvc.edu/courses/school-47-1842959",
+        "https://search.cvc.edu/courses/school-47-999",
+        "https://search.cvc.edu/courses/school-101-1842959",
+        "https://search.cvc.edu/courses/school-101-999",
+        "https://search.cvc.edu/courses/sync-1842959",
+        "https://search.cvc.edu/courses/sync-999",
+    }
+
+
+def test_crawl_fetches_advertised_pages_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = _seed_db_with_offering(tmp_path)
+    in_flight = 0
+    peak_in_flight = 0
+    both_started = asyncio.Event()
+
+    async def search(_term, modality, _subject, page, _school_id):
+        nonlocal in_flight, peak_in_flight
+        if modality == "online_sync":
+            return "<html></html>"
+        if page == 1:
+            return (
+                CARD_HTML.replace("/courses/", "/courses/p1-")
+                + '<a href="/search?page=2" rel="next">2</a><a href="/search?page=3">3</a>'
+            )
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        if in_flight >= 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2)
+        in_flight -= 1
+        return CARD_HTML.replace("/courses/", f"/courses/p{page}-")
+
+    monkeypatch.setattr(cvc_fetcher, "CVCClient", _make_client_cls(search))
+    cvc_fetcher.ingest_terms(["FA26"], db_path=db_path, concurrency=4)
+
+    assert peak_in_flight >= 2
+    conn = db.connect(db_path)
+    refs = {row[0] for row in conn.execute("SELECT source_ref FROM class_offerings")}
+    conn.close()
+    assert refs == {
+        f"https://search.cvc.edu/courses/p{p}-{c}" for p in (1, 2, 3) for c in ("1842959", "999")
+    }
+
+
 @pytest.mark.parametrize("failed_page", [1, 2])
 def test_failed_crawl_preserves_existing_offerings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_page: int,
 ):
     db_path = _seed_db_with_offering(tmp_path)
 
-    def search(_term, _modality, _subject, page):
+    def search(_term, _modality, _subject, page, _school_id):
         if page == failed_page:
             return None
         return CARD_HTML + '<a href="/search?page=2" rel="next">Next</a>'
@@ -265,7 +361,7 @@ def test_unparseable_cards_do_not_block_pagination_or_publication(
     db_path = _seed_db_with_offering(tmp_path, terms=["FA26", "SP27"])
     requests = []
 
-    def search(_term, modality, subject, page):
+    def search(_term, modality, subject, page, _school_id):
         requests.append((modality, subject, page))
         if modality == "online_sync":
             return "<html></html>"
@@ -303,55 +399,6 @@ def test_unparseable_cards_do_not_block_pagination_or_publication(
     assert refs == expected
     assert any(record.levelname == "WARNING" for record in caplog.records)
     assert f"FA26/online_async subject=MATH page={bad_page}" in caplog.text
-
-
-def _add_course(conn: sqlite3.Connection, assist_id: int, prefix: str) -> int:
-    cc_id = conn.execute("SELECT id FROM institutions WHERE code = 'WHC'").fetchone()[0]
-    return db.upsert_course(conn, cc_id, assist_id, prefix, "1", "Course", 3.0, 3.0)
-
-
-def test_subject_prefixes_dedupe_punctuation_without_articulations():
-    conn = _seed_conn()
-    for index, prefix in enumerate(["AH-", "ah", "AHIS", "A&P", "A P", "--"]):
-        _add_course(conn, 3000 + index, prefix)
-    assert cvc_fetcher.ccc_subject_prefixes(conn) == ["A P", "AH", "AHIS"]
-
-
-def test_subject_prefixes_only_include_articulated_sending_courses():
-    conn = _seed_conn()
-    math_id = _add_course(conn, 3000, "MATH")
-    _add_course(conn, 3001, "WELD")
-    cc_id = conn.execute("SELECT id FROM institutions WHERE code = 'WHC'").fetchone()[0]
-    university_id = db.upsert_institution(conn, 900, "UCX", "University", 1, 0)
-    receiving_id = db.upsert_course(
-        conn, university_id, 3002, "UNIMATH", "1", "Calculus", 4.0, 4.0
-    )
-    db.insert_reverse_index_rows(
-        conn, [(receiving_id, cc_id, math_id, True, [], 76, "AllDepartments", [])]
-    )
-    assert cvc_fetcher.ccc_subject_prefixes(conn) == ["MATH"]
-
-
-def test_crawl_fetches_subjects_concurrently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    db_path = _seed_db_with_offering(tmp_path)
-    barrier = threading.Barrier(2, timeout=5)
-
-    def search(_term, _modality, subject, _page):
-        barrier.wait()
-        return CARD_HTML.replace("/courses/", f"/courses/{subject}-")
-
-    monkeypatch.setattr(cvc_fetcher, "CVCClient", _make_client_cls(search))
-    cvc_fetcher.ingest_terms(["FA26"], db_path=db_path, subjects=["MATH", "ZOO"], workers=2)
-
-    conn = db.connect(db_path)
-    refs = {row[0] for row in conn.execute("SELECT source_ref FROM class_offerings")}
-    conn.close()
-    assert refs == {
-        "https://search.cvc.edu/courses/MATH-1842959",
-        "https://search.cvc.edu/courses/MATH-999",
-        "https://search.cvc.edu/courses/ZOO-1842959",
-        "https://search.cvc.edu/courses/ZOO-999",
-    }
 
 
 def test_implausibly_small_refresh_requires_explicit_override():
