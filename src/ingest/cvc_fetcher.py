@@ -36,6 +36,7 @@ MAX_RETRY_AFTER_S = 60
 CVC_MAX_RETRIES = 4
 CVC_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 MAX_PAGES_PER_QUERY = 1_000  # emergency ceiling if CVC omits its advertised final page
+MAX_DRIFT_RECOVERY_PASSES = 2
 MIN_REFRESH_BASELINE = 100
 MIN_REFRESH_RATIO = 0.2
 MODALITIES = ("online_sync", "online_async")
@@ -561,9 +562,42 @@ async def _crawl_query(
             client, term, modality, subject, page, school_id=school_id
         )
         if parsed.card_count == 0:
-            return crawl
+            break
         _append_page(crawl, parsed)
+    await _recover_replica_drift(client, term, modality, subject, crawl, school_id=school_id)
     return crawl
+
+
+async def _recover_replica_drift(
+    client: CVCClient,
+    term: Term,
+    modality: str,
+    subject: str,
+    crawl: QueryCrawl,
+    *,
+    school_id: str | None = None,
+) -> None:
+    """Re-fetch multi-page queries when duplicate URLs signal Elasticsearch replica drift."""
+    expected = len(crawl.records)
+    if crawl.pages < 2 or not expected:
+        return
+    seen = {record.source_ref for record in crawl.records}
+    if len(seen) >= expected:
+        return
+    page_count = crawl.pages
+    for _ in range(MAX_DRIFT_RECOVERY_PASSES):
+        pages = await asyncio.gather(*(
+            _fetch_page(client, term, modality, subject, page, school_id=school_id)
+            for page in range(1, page_count + 1)
+        ))
+        crawl.pages += page_count
+        for parsed, _soup in pages:
+            for record in parsed.records:
+                if record.source_ref not in seen:
+                    seen.add(record.source_ref)
+                    crawl.records.append(record)
+        if len(seen) >= expected:
+            return
 
 
 async def _crawl_pair(

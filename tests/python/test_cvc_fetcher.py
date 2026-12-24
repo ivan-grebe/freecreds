@@ -312,6 +312,39 @@ def test_crawl_fetches_advertised_pages_concurrently(
     }
 
 
+def test_duplicate_cards_trigger_recovery_pass_until_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = _seed_db_with_offering(tmp_path)
+    calls = 0
+
+    def search(_term, modality, _subject, page, _school_id):
+        nonlocal calls
+        if modality == "online_sync":
+            return "<html></html>"
+        calls += 1
+        # Pass 1 duplicates /courses/1842959 on page 2 instead of /courses/777; pass 2 recovers it.
+        if page == 1:
+            return CARD_HTML + '<a href="/search?page=2" rel="next">2</a>'
+        if calls <= 2:
+            return CARD_HTML.replace("/courses/999", "/courses/888")
+        return CARD_HTML.replace("/courses/1842959", "/courses/777").replace("/courses/999", "/courses/888")
+
+    monkeypatch.setattr(cvc_fetcher, "CVCClient", _make_client_cls(search))
+    cvc_fetcher.ingest_terms(["FA26"], db_path=db_path)
+
+    conn = db.connect(db_path)
+    refs = {row[0] for row in conn.execute("SELECT source_ref FROM class_offerings")}
+    conn.close()
+    assert refs == {
+        "https://search.cvc.edu/courses/1842959",
+        "https://search.cvc.edu/courses/999",
+        "https://search.cvc.edu/courses/888",
+        "https://search.cvc.edu/courses/777",
+    }
+    assert calls == 4
+
+
 @pytest.mark.parametrize("failed_page", [1, 2])
 def test_failed_crawl_preserves_existing_offerings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_page: int,
