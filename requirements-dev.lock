@@ -40,7 +40,7 @@ respx==0.23.1
     # via freecreds (pyproject.toml)
 ruff==0.16.0
     # via freecreds (pyproject.toml)
-soupsieve==4.1.6
+soupsieve==2.9.2
     # via beautifulsoup4
 tomli==2.4.1 ; python_full_version < '3.11'
     # via pytest
