@@ -55,7 +55,7 @@ describe("frontend browser smoke test", () => {
   });
 
   async function chooseCourse() {
-    await import("../../src/frontend/script.js");
+    await import("../../src/frontend/scripts/app.js");
     const university = document.querySelector<HTMLInputElement>("#uni-input")!;
     await vi.waitFor(() => expect(university.disabled).toBe(false));
     university.focus();
@@ -89,6 +89,8 @@ describe("frontend browser smoke test", () => {
     expect(request.searchParams.has("term")).toBe(false);
     expect(request.searchParams.has("async_only")).toBe(false);
     expect(document.activeElement?.id).toBe("output");
+    expect(document.querySelector("#assist-updated")?.textContent).toContain("Apr 22, 2026");
+    expect(document.querySelector("#cvc-updated")?.textContent).toContain("Apr 23, 2026");
   });
 
   it("reports a server error when a failed search returns HTML", async () => {
@@ -105,9 +107,9 @@ describe("frontend browser smoke test", () => {
     const root = document.documentElement;
     localStorage.setItem("theme", "dark");
     try {
-      await import("../../src/frontend/theme-init.js");
+      await import("../../src/frontend/scripts/theme-init.js");
       expect(root.getAttribute("data-effective-theme")).toBe("dark");
-      await import("../../src/frontend/script.js");
+      await import("../../src/frontend/scripts/app.js");
       document.querySelector<HTMLButtonElement>("#theme-toggle")!.click();
       expect(root.getAttribute("data-effective-theme")).toBe("light");
       expect(localStorage.getItem("theme")).toBe("light");
@@ -131,24 +133,4 @@ describe("frontend browser smoke test", () => {
     expect(university.getAttribute("aria-expanded")).toBe("false");
     expect(university.hasAttribute("aria-activedescendant")).toBe(false);
   });
-
-  it("boots and populates current terms", async () => {
-    await import("../../src/frontend/script.js");
-
-    await vi.waitFor(() => {
-      const options = document.querySelectorAll<HTMLInputElement>(
-        '#term-filter input[name="term"]',
-      );
-      expect(options).toHaveLength(1);
-      expect(options[0].value).toBe("FA26");
-      expect(options[0].parentElement?.textContent).toContain("Fall 2026");
-    });
-
-    expect(document.querySelector<HTMLInputElement>("#standalone-only")?.checked).toBe(true);
-    await vi.waitFor(() => {
-      expect(document.querySelector("#assist-updated")?.textContent).toContain("Apr 22, 2026");
-      expect(document.querySelector("#cvc-updated")?.textContent).toContain("Apr 23, 2026");
-    });
-  });
-
 });

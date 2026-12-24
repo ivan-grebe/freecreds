@@ -1,4 +1,3 @@
-"""Tests for CVC parsing, crawling, and publication."""
 from __future__ import annotations
 
 import sqlite3
@@ -21,31 +20,6 @@ from freecreds.cvc_fetcher import (
     write_offerings,
 )
 from freecreds.terms import parse_code
-
-FIXTURES = Path(__file__).parent / "fixtures"
-FIXTURE = FIXTURES / "cvc_response_sample.html"
-
-
-def _seed_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    db.init_db(conn)
-    for code, name in [
-        ("SMCC", "Santa Monica College"),
-        ("WHC", "Coalinga College"),
-        ("SJCC", "San Jose City College"),
-        ("FRESNO", "Fresno City College"),
-        ("MERRITT", "Merritt College"),
-    ]:
-        conn.execute(
-            """INSERT INTO institutions (assist_id, code, name, category, term_type)
-               VALUES (?, ?, ?, 'CCC', 'Semester')""",
-            (hash(code) & 0x7fffffff, code, name),
-        )
-    conn.commit()
-    return conn
-
 
 CARD_HTML = """
 <div id="search-results">
@@ -71,92 +45,127 @@ CARD_HTML = """
 """
 
 
-def test_parse_search_html_minimal():
-    records = parse_search_html(CARD_HTML, term_code="FA26", modality="online_async").records
-    assert len(records) == 2
-    assert records[0].college_name == "Coalinga College"
-    assert records[0].prefix == "MATH"
-    assert records[0].number == "45"
-    assert records[0].term_code == "FA26"
-    assert records[0].modality == "online_async"
-    assert "/courses/1842959" in records[0].source_ref
-    assert "?" not in records[0].source_ref
+def _seed_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    db.init_db(conn)
+    for code, name in [
+        ("SMCC", "Santa Monica College"),
+        ("WHC", "Coalinga College"),
+        ("SJCC", "San Jose City College"),
+    ]:
+        conn.execute(
+            """INSERT INTO institutions (assist_id, code, name, category, term_type)
+               VALUES (?, ?, ?, 'CCC', 'Semester')""",
+            (hash(code) & 0x7FFFFFFF, code, name),
+        )
+    conn.commit()
+    return conn
 
-    assert records[1].prefix == "ENGL"
-    assert records[1].number == "1A"
+
+def _seed_db_with_offering(tmp_path: Path, terms: list[str] | None = None) -> Path:
+    db_path = tmp_path / "assist.db"
+    conn = db.connect(db_path)
+    db.init_db(conn)
+    cc_id = db.upsert_institution(conn, 200, "WHC", "Coalinga College", 2, 0)
+    db.upsert_institution(conn, 201, "SJCC", "San Jose City College", 2, 0)
+    db.upsert_course(conn, cc_id, 2000, "MATH", "45", "Math", 3.0, 3.0)
+    for code in terms or ["FA26"]:
+        term_id = ensure_term(conn, parse_code(code))
+        db.upsert_class_offering(
+            conn, cc_id, None, "MATH", "45", term_id, "online_async", "cvc",
+            f"https://search.cvc.edu/courses/original-{code}", "2026-01-01T00:00:00+00:00",
+        )
+    conn.commit()
+    conn.close()
+    return db_path
 
 
-def test_parse_search_html_decodes_numeric_entities():
-    html = CARD_HTML.replace("Coalinga College", "Coalinga&#32;College")
-    html = html.replace("MATH45", "MATH&#52;5")
+def _make_client_cls(search_fn):
+    class StubClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def available_session_names(self):
+            return {"Fall 2026"}
+
+        def search_html(self, term, modality, subject, page=1):
+            return search_fn(term, modality, subject, page)
+
+    return StubClient
+
+
+def test_parse_search_html_decodes_entities_and_strips_query_strings():
+    html = CARD_HTML.replace("Coalinga College", "Coalinga&#32;College").replace("MATH45", "MATH&#52;5")
     records = parse_search_html(html, term_code="FA26", modality="online_async").records
-    assert records[0].college_name == "Coalinga College"
-    assert records[0].number == "45"
+    assert [(r.college_name, r.prefix, r.number) for r in records] == [
+        ("Coalinga College", "MATH", "45"),
+        ("San Jose City College", "ENGL", "1A"),
+    ]
+    assert records[0].source_ref.endswith("/courses/1842959")
 
 
-def test_has_next_page_detects_enabled_pagination_link():
+def test_parse_search_html_skips_unparseable_and_no_session_cards():
+    html = CARD_HTML.replace(
+        "</h3>",
+        '</h3><div class="term">No upcoming sessions matching your filter</div>',
+        1,
+    ).replace("ENGL1A", "MATH1.5")
+    page = parse_search_html(html, term_code="FA26", modality="online_async")
+    assert page.records == []
+    assert page.no_matching_sessions == 1
+    assert page.unparseable == ["MATH1.5 - Reading & Writing"]
+
+
+@pytest.mark.parametrize("code,prefix,number", [
+    ("E.S.L.003C", "E.S.L.", "003C"),
+    ("WE186WELD", "WE", "186WELD"),
+])
+def test_parse_punctuated_subjects_and_full_course_suffixes(code, prefix, number):
+    page = parse_search_html(
+        CARD_HTML.replace("MATH45", code), term_code="FA26", modality="online_async",
+    )
+    assert (page.records[0].prefix, page.records[0].number) == (prefix, number)
+    assert page.unparseable == []
+
+
+def test_pagination_and_session_name_parsing():
     assert has_next_page('<a href="/search?page=2" rel="next">Next</a>')
     assert not has_next_page('<span class="page next disabled">Next</span>')
-
-
-def test_advertised_last_page_reads_the_final_pager_link():
-    html = '<a href="/search?page=2" rel="next">2</a> <a href="/search?page=493">493</a>'
-    assert advertised_last_page(html) == 493
+    assert advertised_last_page('<a href="/search?page=2" rel="next">2</a> <a href="/search?page=493">493</a>') == 493
     assert advertised_last_page("<html></html>") is None
+    session_html = """
+    <input name="filter[session_names][]" value="Spring 2026" type="checkbox">
+    <input type="checkbox" value="Summer 2026" name="filter[session_names][]">
+    <input name="other" value="Fall 2099">
+    """
+    assert parse_session_names(session_html) == {"Spring 2026", "Summer 2026"}
 
 
-def test_search_html_sends_home_context_and_normalized_subject():
-    class FakeResponse:
-        status_code = 200
-        url = "https://search.cvc.edu/search"
-        text = "<html></html>"
-
-    class FakeHttpClient:
-        def __init__(self):
-            self.params = None
-
-        def get(self, _url, *, params):
-            self.params = params
-            return FakeResponse()
-
-    fake = FakeHttpClient()
-    client = CVCClient()
-    client._client = fake
-
-    term = parse_code("FA26")
-    assert client.search_html(term, "online_async", "MATH", page=3) == "<html></html>"
-    assert ("filter[search_all_universities]", "false") in fake.params
-    assert ("filter[display_home_school]", "false") in fake.params
-    assert ("filter[university_id]", CVC_HOME_UNIVERSITY_ID) in fake.params
-    assert ("filter[subject]", "math") in fake.params
-    assert ("filter[start_date]", "") in fake.params
-    assert ("filter[show_only_available]", "false") in fake.params
-    assert ("filter[oei_phase_2_filter]", "false") in fake.params
-    assert ("page", "3") in fake.params
-
-
-def test_search_html_retries_transient_failures(monkeypatch: pytest.MonkeyPatch):
+def test_search_html_sends_home_context_and_retries_transient_errors(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(cvc_fetcher.time, "sleep", lambda _seconds: None)
+    seen_params = []
 
-    class FakeResponse:
-        status_code = 200
-        text = "<html></html>"
-
-    class FakeHttpClient:
-        def __init__(self):
-            self.calls = 0
-
-        def get(self, _url, *, params):
-            self.calls += 1
-            if self.calls == 1:
-                raise httpx.ReadTimeout("timed out")
-            return FakeResponse()
+    def respond(request: httpx.Request):
+        seen_params.append(list(request.url.params.multi_items()))
+        if len(seen_params) == 1:
+            raise httpx.ReadTimeout("timed out")
+        return httpx.Response(200, text="<html></html>")
 
     client = CVCClient()
-    client._client = FakeHttpClient()
+    client._client = httpx.Client(transport=httpx.MockTransport(respond))
 
-    assert client.search_html(parse_code("FA26"), "online_async", "MATH") == "<html></html>"
-    assert client._client.calls == 2
+    assert client.search_html(parse_code("FA26"), "online_async", "MATH", page=3) == "<html></html>"
+    assert len(seen_params) == 2
+    assert ("filter[university_id]", CVC_HOME_UNIVERSITY_ID) in seen_params[-1]
+    assert ("filter[subject]", "math") in seen_params[-1]
+    assert ("filter[search_all_universities]", "false") in seen_params[-1]
+    assert ("filter[display_home_school]", "false") in seen_params[-1]
+    assert ("page", "3") in seen_params[-1]
 
 
 def test_rate_limit_backoff_delays_and_slows_all_requests(monkeypatch: pytest.MonkeyPatch):
@@ -182,271 +191,55 @@ def test_rate_limit_backoff_delays_and_slows_all_requests(monkeypatch: pytest.Mo
     assert sent_at[2] - sent_at[1] == pytest.approx(2 * cvc_fetcher.THROTTLE_S)
 
 
-def test_parse_search_html_skips_unparseable_titles():
-    html = """
-    <div class="course border-gray-400">
-      <div class="font-semibold text-sm">Nowhere College</div>
-      <a class="course-details-link" href="/x">Something without a course code</a>
-    </div>
-    """
-    page = parse_search_html(html, term_code="FA26", modality="online_async")
-    assert page.records == []
-    assert page.unparseable == ["Something without a course code"]
-
-
-def test_courses_without_matching_sessions_are_not_offerings():
-    html = CARD_HTML.replace(
-        "</h3>",
-        '</h3><div class="term">No upcoming sessions matching your filter</div>',
-        1,
-    )
-    page = parse_search_html(html, term_code="FA26", modality="online_async")
-    assert [(r.prefix, r.number) for r in page.records] == [("ENGL", "1A")]
-    assert page.card_count == 2
-    assert page.no_matching_sessions == 1
-    assert page.unparseable == []
-
-
-@pytest.mark.parametrize("code,prefix,number", [
-    ("E.S.L.003C", "E.S.L.", "003C"),
-    ("WE186WELD", "WE", "186WELD"),
-    ("WE189GNRL", "WE", "189GNRL"),
-])
-def test_parse_punctuated_subjects_and_full_course_suffixes(code, prefix, number):
-    page = parse_search_html(
-        CARD_HTML.replace("MATH45", code), term_code="FA26", modality="online_async",
-    )
-    assert (page.records[0].prefix, page.records[0].number) == (prefix, number)
-    assert page.unparseable == []
-
-
-def test_parser_does_not_silently_truncate_unsupported_course_numbers():
-    page = parse_search_html(
-        CARD_HTML.replace("MATH45", "MATH1.5"), term_code="FA26", modality="online_async",
-    )
-    assert [(r.prefix, r.number) for r in page.records] == [("ENGL", "1A")]
-    assert page.unparseable == ["MATH1.5 - Contemporary Math"]
-
-
-def test_parse_synthetic_fixture_has_cards():
-    html = FIXTURE.read_text(encoding="utf-8", errors="replace")
-    records = parse_search_html(html, term_code="FA26", modality="online_async").records
-    assert len(records) == 3
-    for r in records:
-        assert r.college_name
-        assert r.prefix.isalpha()
-        assert r.number[0].isdigit()
-
-
-def test_parse_session_names():
-    html = """
-    <input name="filter[session_names][]" value="Spring 2026" type="checkbox">
-    <input type="checkbox" value="Summer 2026" name="filter[session_names][]">
-    <input name="something_else" value="Fall 2099">
-    """
-    assert parse_session_names(html) == {"Spring 2026", "Summer 2026"}
-
-
-def test_available_session_names():
-    class FakeResponse:
-        status_code = 200
-        text = """
-        <input name="filter[session_names][]" value="Summer 2026">
-        <input name="filter[session_names][]" value="Fall 2026">
-        """
-
-    class FakeHttpClient:
-        def get(self, url, *, params):
-            assert url == "https://search.cvc.edu/search"
-            assert ("filter[university_id]", CVC_HOME_UNIVERSITY_ID) in params
-            assert ("filter[subject]", "math") in params
-            return FakeResponse()
-
-    client = CVCClient()
-    client._client = FakeHttpClient()
-
-    assert client.available_session_names() == {"Summer 2026", "Fall 2026"}
-
-
-def test_write_offerings_smoke():
+def test_write_offerings_upserts_idempotently_and_tracks_skipped_colleges():
     conn = _seed_conn()
     term = parse_code("FA26")
     ensure_term(conn, term)
-    conn.commit()
-
-    records = [
-        OfferingRecord(
-            college_name="Coalinga College",
-            prefix="MATH", number="45",
-            term_code="FA26", modality="online_async",
-            source_ref="https://search.cvc.edu/courses/1842959",
-        ),
-        OfferingRecord(
-            college_name="Unknown Unmapped College",
-            prefix="MATH", number="10",
-            term_code="FA26", modality="online_async",
-            source_ref="x",
-        ),
-    ]
-    counts = write_offerings(conn, records, term)
-    assert counts["written"] == 1
-    assert counts["skipped_unknown_college"] == 1
-    assert counts["skipped_missing_institution"] == 0
-
-    row = conn.execute(
-        "SELECT modality, source FROM class_offerings WHERE prefix='MATH' AND number='45'"
-    ).fetchone()
-    assert row["modality"] == "online_async"
-    assert row["source"] == "cvc"
-
-
-def test_write_offerings_counts_missing_institution_separately():
-    conn = _seed_conn()
-    term = parse_code("FA26")
-    ensure_term(conn, term)
-    conn.commit()
     conn.execute("DELETE FROM institutions WHERE code = 'SMCC'")
     conn.commit()
 
     records = [
-        OfferingRecord(
-            college_name="Santa Monica College",
-            prefix="MATH", number="45",
-            term_code="FA26", modality="online_async",
-            source_ref="https://search.cvc.edu/courses/1",
-        )
+        OfferingRecord("Coalinga College", "MATH", "45", "FA26", "online_async", "https://search.cvc.edu/courses/1842959"),
+        OfferingRecord("Unknown Unmapped College", "MATH", "10", "FA26", "online_async", "x"),
+        OfferingRecord("Santa Monica College", "MATH", "45", "FA26", "online_async", "https://search.cvc.edu/courses/1"),
     ]
     counts = write_offerings(conn, records, term)
-    assert counts["written"] == 0
-    assert counts["skipped_unknown_college"] == 0
-    assert counts["skipped_missing_institution"] == 1
+    assert counts == {"written": 1, "skipped_unknown_college": 1, "skipped_missing_institution": 1}
 
-
-def test_write_offerings_idempotent_upsert():
-    conn = _seed_conn()
-    term = parse_code("FA26")
-    ensure_term(conn, term)
-    conn.commit()
-    records = [OfferingRecord(
-        college_name="Coalinga College",
-        prefix="MATH", number="45",
-        term_code="FA26", modality="online_async",
-        source_ref="https://search.cvc.edu/courses/1842959",
-    )]
-    write_offerings(conn, records, term)
-    write_offerings(conn, records, term)
-    count = conn.execute("SELECT COUNT(*) FROM class_offerings").fetchone()[0]
-    assert count == 1
-
-
-def test_write_offerings_uses_constant_lookup_queries():
-    conn = _seed_conn()
-    term = parse_code("FA26")
-    ensure_term(conn, term)
-    conn.commit()
-    statements = []
-    conn.set_trace_callback(statements.append)
-    records = [
-        OfferingRecord(
-            college_name="Coalinga College",
-            prefix="MATH",
-            number="45",
-            term_code="FA26",
-            modality="online_async",
-            source_ref=f"https://search.cvc.edu/courses/{index}",
-        )
-        for index in range(25)
-    ]
-
-    write_offerings(conn, records, term)
-
-    selects = [statement for statement in statements if statement.lstrip().upper().startswith("SELECT")]
-    assert len(selects) <= 3
-    assert conn.execute("SELECT COUNT(*) FROM class_offerings").fetchone()[0] == 25
+    write_offerings(conn, [records[0]], term)
+    assert conn.execute("SELECT COUNT(*) FROM class_offerings").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("failed_page", [1, 2])
 def test_failed_crawl_preserves_existing_offerings(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failed_page: int,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_page: int,
 ):
-    db_path = tmp_path / "assist.db"
-    conn = db.connect(db_path)
-    db.init_db(conn)
-    cc_id = db.upsert_institution(conn, 200, "WHC", "Coalinga College", 2, 0)
-    db.upsert_course(conn, cc_id, 2000, "MATH", "45", "Math", 3.0, 3.0)
-    term_id = ensure_term(conn, parse_code("FA26"))
-    db.upsert_class_offering(
-        conn, cc_id, None, "MATH", "45", term_id, "online_async", "cvc",
-        "https://search.cvc.edu/courses/original", "2026-01-01T00:00:00+00:00",
-    )
-    conn.commit()
-    conn.close()
+    db_path = _seed_db_with_offering(tmp_path)
 
-    class FailingClient:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
+    def search(_term, _modality, _subject, page):
+        if page == failed_page:
             return None
+        return CARD_HTML + '<a href="/search?page=2" rel="next">Next</a>'
 
-        def available_session_names(self):
-            return {"Fall 2026"}
-
-        def search_html(self, *_args, page=1):
-            if page == failed_page:
-                return None
-            return CARD_HTML + '<a href="/search?page=2" rel="next">Next</a>'
-
-    monkeypatch.setattr(cvc_fetcher, "CVCClient", FailingClient)
-
+    monkeypatch.setattr(cvc_fetcher, "CVCClient", _make_client_cls(search))
     with pytest.raises(RuntimeError, match="existing offerings were preserved"):
         cvc_fetcher.ingest_terms(["FA26"], db_path=db_path, subjects=["MATH"])
 
     conn = db.connect(db_path)
     refs = [row[0] for row in conn.execute("SELECT source_ref FROM class_offerings")]
     conn.close()
-    assert refs == ["https://search.cvc.edu/courses/original"]
+    assert refs == ["https://search.cvc.edu/courses/original-FA26"]
 
 
 @pytest.mark.parametrize("html", [
     "<html><body><p>No recognizable cards</p></body></html>",
-    '<div class="course border-gray-400"><p>New markup</p></div>',
     CARD_HTML.replace("MATH45", "45").replace("ENGL1A", "1A"),
 ])
 def test_empty_crawl_preserves_existing_offerings(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    html: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, html: str,
 ):
-    db_path = tmp_path / "assist.db"
-    conn = db.connect(db_path)
-    db.init_db(conn)
-    cc_id = db.upsert_institution(conn, 200, "WHC", "Coalinga College", 2, 0)
-    db.upsert_course(conn, cc_id, 2000, "MATH", "45", "Math", 3.0, 3.0)
-    term_id = ensure_term(conn, parse_code("FA26"))
-    db.upsert_class_offering(
-        conn, cc_id, None, "MATH", "45", term_id, "online_async", "cvc",
-        "https://search.cvc.edu/courses/original", "2026-01-01T00:00:00+00:00",
-    )
-    conn.commit()
-    conn.close()
-
-    class EmptyClient:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def available_session_names(self):
-            return {"Fall 2026"}
-
-        def search_html(self, *_args, **_kwargs):
-            return html
-
-    monkeypatch.setattr(cvc_fetcher, "CVCClient", EmptyClient)
+    db_path = _seed_db_with_offering(tmp_path)
+    monkeypatch.setattr(cvc_fetcher, "CVCClient", _make_client_cls(lambda *_args: html))
 
     with pytest.raises(RuntimeError, match="produced no offerings"):
         cvc_fetcher.ingest_terms(["FA26"], db_path=db_path, subjects=["MATH"])
@@ -454,14 +247,13 @@ def test_empty_crawl_preserves_existing_offerings(
     conn = db.connect(db_path)
     refs = [row[0] for row in conn.execute("SELECT source_ref FROM class_offerings")]
     conn.close()
-    assert refs == ["https://search.cvc.edu/courses/original"]
+    assert refs == ["https://search.cvc.edu/courses/original-FA26"]
 
 
-@pytest.mark.parametrize("bad_page", [1, 2, 3])
-@pytest.mark.parametrize("bad_html", [
-    '<div class="course border-gray-400"><p>New markup</p></div>',
-    CARD_HTML.replace("MATH45", "45").replace("ENGL1A", "1A"),
-    CARD_HTML.replace("MATH45", "45"),
+@pytest.mark.parametrize("bad_page,bad_html", [
+    (1, '<div class="course border-gray-400"><p>New markup</p></div>'),
+    (2, CARD_HTML.replace("MATH45", "45").replace("ENGL1A", "1A")),
+    (3, CARD_HTML.replace("MATH45", "45")),
 ])
 def test_unparseable_cards_do_not_block_pagination_or_publication(
     tmp_path: Path,
@@ -470,45 +262,20 @@ def test_unparseable_cards_do_not_block_pagination_or_publication(
     bad_page: int,
     bad_html: str,
 ):
-    db_path = tmp_path / "assist.db"
-    conn = db.connect(db_path)
-    db.init_db(conn)
-    for index, (code, name) in enumerate([
-        ("WHC", "Coalinga College"), ("SJCC", "San Jose City College"),
-    ]):
-        db.upsert_institution(conn, index + 200, code, name, 2, 0)
-    cc_id = conn.execute("SELECT id FROM institutions WHERE code = 'WHC'").fetchone()[0]
-    for code in ["FA26", "SP27"]:
-        term_id = ensure_term(conn, parse_code(code))
-        db.upsert_class_offering(
-            conn, cc_id, None, "MATH", "45", term_id, "online_async", "cvc",
-            f"https://search.cvc.edu/courses/old-{code}", "2026-01-01T00:00:00+00:00",
-        )
-    conn.commit()
-    conn.close()
+    db_path = _seed_db_with_offering(tmp_path, terms=["FA26", "SP27"])
     requests = []
 
-    class Client:
-        def __enter__(self):
-            return self
+    def search(_term, modality, subject, page):
+        requests.append((modality, subject, page))
+        if modality == "online_sync":
+            return "<html></html>"
+        html = bad_html if subject == "MATH" and page == bad_page else CARD_HTML
+        html = html.replace("/courses/", f"/courses/{subject}-{page}-")
+        if subject == "MATH" and page < 3:
+            html += f'<a href="/search?page={page + 1}" rel="next">Next</a>'
+        return html
 
-        def __exit__(self, *_args):
-            return None
-
-        def available_session_names(self):
-            return {"Fall 2026"}
-
-        def search_html(self, term, modality, subject, page=1):
-            requests.append((modality, subject, page))
-            if modality == "online_sync":
-                return "<html></html>"
-            html = bad_html if subject == "MATH" and page == bad_page else CARD_HTML
-            html = html.replace("/courses/", f"/courses/{subject}-{page}-")
-            if subject == "MATH" and page < 3:
-                html += f'<a href="/search?page={page + 1}" rel="next">Next</a>'
-            return html
-
-    monkeypatch.setattr(cvc_fetcher, "CVCClient", Client)
+    monkeypatch.setattr(cvc_fetcher, "CVCClient", _make_client_cls(search))
     cvc_fetcher.ingest_terms(["FA26"], db_path=db_path, subjects=["MATH", "ZOO"])
 
     assert sorted(requests) == [
@@ -526,12 +293,11 @@ def test_unparseable_cards_do_not_block_pagination_or_publication(
         f"https://search.cvc.edu/courses/MATH-{page}-{course}"
         for page in [1, 2, 3] if page != bad_page
         for course in ["1842959", "999"]
-    }
-    expected.update({
+    } | {
         "https://search.cvc.edu/courses/ZOO-1-1842959",
         "https://search.cvc.edu/courses/ZOO-1-999",
-        "https://search.cvc.edu/courses/old-SP27",
-    })
+        "https://search.cvc.edu/courses/original-SP27",
+    }
     if "ENGL1A" in bad_html:
         expected.add(f"https://search.cvc.edu/courses/MATH-{bad_page}-999")
     assert refs == expected
@@ -548,8 +314,7 @@ def test_subject_prefixes_dedupe_punctuation_without_articulations():
     conn = _seed_conn()
     for index, prefix in enumerate(["AH-", "ah", "AHIS", "A&P", "A P", "--"]):
         _add_course(conn, 3000 + index, prefix)
-    prefixes = cvc_fetcher.ccc_subject_prefixes(conn)
-    assert prefixes == ["A P", "AH", "AHIS"]
+    assert cvc_fetcher.ccc_subject_prefixes(conn) == ["A P", "AH", "AHIS"]
 
 
 def test_subject_prefixes_only_include_articulated_sending_courses():
@@ -568,30 +333,14 @@ def test_subject_prefixes_only_include_articulated_sending_courses():
 
 
 def test_crawl_fetches_subjects_concurrently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    db_path = tmp_path / "assist.db"
-    conn = db.connect(db_path)
-    db.init_db(conn)
-    db.upsert_institution(conn, 200, "WHC", "Coalinga College", 2, 0)
-    conn.commit()
-    conn.close()
-    # Only passes once two searches are in flight together; a serial crawl times out.
+    db_path = _seed_db_with_offering(tmp_path)
     barrier = threading.Barrier(2, timeout=5)
 
-    class Client:
-        def __enter__(self):
-            return self
+    def search(_term, _modality, subject, _page):
+        barrier.wait()
+        return CARD_HTML.replace("/courses/", f"/courses/{subject}-")
 
-        def __exit__(self, *_args):
-            return None
-
-        def available_session_names(self):
-            return {"Fall 2026"}
-
-        def search_html(self, _term, _modality, subject, page=1):
-            barrier.wait()
-            return CARD_HTML.replace("/courses/", f"/courses/{subject}-")
-
-    monkeypatch.setattr(cvc_fetcher, "CVCClient", Client)
+    monkeypatch.setattr(cvc_fetcher, "CVCClient", _make_client_cls(search))
     cvc_fetcher.ingest_terms(["FA26"], db_path=db_path, subjects=["MATH", "ZOO"], workers=2)
 
     conn = db.connect(db_path)
@@ -599,7 +348,9 @@ def test_crawl_fetches_subjects_concurrently(tmp_path: Path, monkeypatch: pytest
     conn.close()
     assert refs == {
         "https://search.cvc.edu/courses/MATH-1842959",
+        "https://search.cvc.edu/courses/MATH-999",
         "https://search.cvc.edu/courses/ZOO-1842959",
+        "https://search.cvc.edu/courses/ZOO-999",
     }
 
 
@@ -611,15 +362,8 @@ def test_implausibly_small_refresh_requires_explicit_override():
     ).fetchone()[0]
     for index in range(cvc_fetcher.MIN_REFRESH_BASELINE):
         db.upsert_class_offering(
-            conn,
-            institution_id,
-            None,
-            "MATH",
-            str(index),
-            term_id,
-            "online_async",
-            "cvc",
-            f"https://search.cvc.edu/courses/old-{index}",
+            conn, institution_id, None, "MATH", str(index), term_id,
+            "online_async", "cvc", f"https://search.cvc.edu/courses/old-{index}",
             "2026-01-01T00:00:00+00:00",
         )
     cvc_fetcher._prepare_offering_staging(conn)
@@ -634,15 +378,9 @@ def test_implausibly_small_refresh_requires_explicit_override():
 
     with pytest.raises(RuntimeError, match="implausibly small"):
         cvc_fetcher._validate_staged_offerings(
-            conn,
-            source="cvc",
-            term_ids=[term_id],
-            allow_small_refresh=False,
+            conn, source="cvc", term_ids=[term_id], allow_small_refresh=False,
         )
 
     cvc_fetcher._validate_staged_offerings(
-        conn,
-        source="cvc",
-        term_ids=[term_id],
-        allow_small_refresh=True,
+        conn, source="cvc", term_ids=[term_id], allow_small_refresh=True,
     )

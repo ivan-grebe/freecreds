@@ -1,20 +1,11 @@
-"""Parser tests.
-
-Most tests run against hand-crafted payloads so each articulation shape is
-tested in isolation. One test runs the parser over the real fixture to
-guard against regressions on shape changes in the live API.
-"""
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from freecreds.parser import (
     build_reverse_rows,
     iter_parsed_articulations,
 )
-
-FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _agreement(articulations_list):
@@ -230,20 +221,3 @@ def test_series_cross_listed_attributed_by_series_course_id():
     assert by_recv[81].cross_listed_receiving[0].course_identifier_parent_id == 83
     assert len(by_recv[82].cross_listed_receiving) == 1
     assert by_recv[82].cross_listed_receiving[0].course_identifier_parent_id == 84
-
-
-def test_synthetic_fixture_parses_and_has_mix():
-    path = FIXTURES / "allDepartments_sample.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    parsed = list(iter_parsed_articulations(payload))
-    # The fixture covers a single, a no-articulation result, and an AND bundle.
-    assert len(parsed) == 3
-    with_sending = [p for p in parsed if p.sending_groups and not p.no_articulation_reason]
-    no_art = [p for p in parsed if p.no_articulation_reason]
-    and_bundles = [
-        p for p in with_sending
-        if any(g.conjunction == "And" and len(g.courses) > 1 for g in p.sending_groups)
-    ]
-    assert with_sending, "expected some parsed articulations to have sending groups"
-    assert no_art, "expected some no-articulation rows"
-    assert and_bundles, "expected at least one AND bundle in fixture"

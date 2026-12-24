@@ -29,7 +29,7 @@ Requirements: Python 3.10+, Node.js 22.13+, npm, and SQLite.
 ```bash
 git clone https://github.com/ivan-grebe/freecreds.git
 cd freecreds
-python -m pip install -c config/requirements-dev.lock -e ".[dev]"
+python -m pip install -c requirements-dev.lock -e ".[dev]"
 npm ci
 ```
 

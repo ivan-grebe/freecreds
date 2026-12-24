@@ -47,13 +47,9 @@ export function createCombo({
         id: `${list.id}-option-${index}`,
         "aria-selected": String(index === state.activeIndex),
         "data-index": String(index),
-      });
-      for (const part of [].concat(renderItem(item))) {
-        if (part instanceof Node) option.appendChild(part);
-        else if (part != null) option.appendChild(document.createTextNode(String(part)));
-      }
+      }, renderItem(item));
       option.addEventListener("mousedown", (event) => {
-        // This runs before input blur closes the list.
+        // Prevent blur from closing the list before click selection finishes.
         event.preventDefault();
         select(index);
       });
@@ -152,26 +148,23 @@ export function createCombo({
     return match || null;
   }
 
+  function setItems(items) {
+    state.items = items;
+    state.filtered = items.slice();
+    state.activeIndex = -1;
+    state.selected = null;
+    input.value = "";
+    setOpen(false);
+  }
+
   return {
-    setItems(items) {
-      state.items = items;
-      state.filtered = items.slice();
-      state.activeIndex = -1;
-      state.selected = null;
-      input.value = "";
-      setOpen(false);
-    },
+    setItems,
     setEnabled(enabled, placeholder) {
       input.disabled = !enabled;
       if (placeholder !== undefined) input.placeholder = placeholder;
     },
     reset() {
-      state.items = [];
-      state.filtered = [];
-      state.activeIndex = -1;
-      state.selected = null;
-      input.value = "";
-      setOpen(false);
+      setItems([]);
     },
     tryPromoteTypedSelection: promoteTypedSelection,
   };

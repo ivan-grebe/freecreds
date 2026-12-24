@@ -49,24 +49,14 @@ def test_ingestion_keeps_bundles_and_cross_listed_reverse_results():
     conn.close()
 
 
-def test_all_targets_returns_failure_when_any_target_failed(monkeypatch):
+@pytest.mark.parametrize("failed,expected_exit", [(["UCB"], 1), ([], 0)])
+def test_all_targets_exit_code_reflects_failures(monkeypatch, failed, expected_exit):
     monkeypatch.setattr(
         ingester,
         "ingest_all_targets",
-        lambda *_args, **_kwargs: {"succeeded": ["CSUFULL"], "failed": ["UCB"]},
+        lambda *_args, **_kwargs: {"succeeded": ["CSUFULL"], "failed": failed},
     )
-
-    assert ingester.main(["--all"]) == 1
-
-
-def test_all_targets_returns_success_when_every_target_succeeded(monkeypatch):
-    monkeypatch.setattr(
-        ingester,
-        "ingest_all_targets",
-        lambda *_args, **_kwargs: {"succeeded": ["CSUFULL"], "failed": []},
-    )
-
-    assert ingester.main(["--all"]) == 0
+    assert ingester.main(["--all"]) == expected_exit
 
 
 def test_course_cache_skips_identical_writes_but_keeps_metadata_current():

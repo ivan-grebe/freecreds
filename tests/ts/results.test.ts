@@ -1,6 +1,44 @@
 // @vitest-environment happy-dom
 import { expect, it, vi } from "vitest";
-import { renderResults } from "../../src/frontend/results.js";
+import { renderResults } from "../../src/frontend/scripts/results.js";
+import { cvcSourceHref, dedupeBundleRows } from "../../src/frontend/scripts/ui-logic.js";
+
+it("combines duplicate representations of the same AND bundle and keeps the best offering status", () => {
+  const shared = {
+    cc_code: "TEST",
+    academic_year_id: 76,
+    is_standalone: false,
+    receiving_companion_courses: [],
+  };
+  const result = dedupeBundleRows([
+    {
+      ...shared,
+      cc_course: { prefix: "MATH", number: "1A", title: "A" },
+      companion_courses: [{ prefix: "MATH", number: "1B", title: "B" }],
+      sources: ["AllDepartments"],
+      offering_status: "online_sync",
+    },
+    {
+      ...shared,
+      cc_course: { prefix: "MATH", number: "1B", title: "B" },
+      companion_courses: [{ prefix: "MATH", number: "1A", title: "A" }],
+      sources: ["Major: Mathematics"],
+      offering_status: "async_online",
+    },
+  ]);
+
+  expect(result).toHaveLength(1);
+  expect(result[0].offering_status).toBe("async_online");
+  expect(result[0].sources).toEqual(["AllDepartments", "Major: Mathematics"]);
+});
+
+it("accepts only trusted HTTPS CVC links", () => {
+  expect(cvcSourceHref("https://search.cvc.edu/courses/1842959"))
+    .toBe("https://search.cvc.edu/courses/1842959");
+  expect(cvcSourceHref("http://search.cvc.edu/courses/1842959")).toBeNull();
+  expect(cvcSourceHref("https://example.com/courses/1842959")).toBeNull();
+  expect(cvcSourceHref("not a URL")).toBeNull();
+});
 
 it("groups alternatives by college while preserving the complete required course combination", () => {
   const a = { prefix: "MATH", number: "1A", title: "Calculus I" };
@@ -17,9 +55,11 @@ it("groups alternatives by college while preserving the complete required course
     results: [
       { ...shared, cc_course: a, companion_courses: [b] },
       { ...shared, cc_course: b, companion_courses: [a] },
-      { ...shared, cc_course: { ...a, number: "20" }, companion_courses: [], is_standalone: true,
+      {
+        ...shared, cc_course: { ...a, number: "20" }, companion_courses: [], is_standalone: true,
         academic_year: "2024-2025", academic_year_id: 75, sources: ["Major: Physics"],
-        assist_url: "https://assist.org/transfer/results?year=75&institution=200&agreement=100" },
+        assist_url: "https://assist.org/transfer/results?year=75&institution=200&agreement=100",
+      },
     ],
     no_articulation: [],
   }, { showAll: vi.fn(), includeCombinations: vi.fn(), cvcRefresh: "", standaloneOnly: false });
