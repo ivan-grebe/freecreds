@@ -1,9 +1,4 @@
-"""Fetch CVC online offerings for the CCC subject prefixes in the ASSIST database.
-
-Searches require a subject and the browser-style home-school filters below.
-Unparseable cards are skipped; HTTP failures and empty or implausibly small
-crawls abort before replacing existing offerings.
-"""
+"""Fetch CVC offerings per subject; aborts before replacing data on HTTP errors or implausibly small crawls."""
 from __future__ import annotations
 
 import argparse
@@ -18,12 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from html import unescape
-from html.parser import HTMLParser
 from itertools import product
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from bs4 import BeautifulSoup
 
 from . import db
 from .cvc_college_map import lookup as cvc_code_for
@@ -58,7 +53,6 @@ def _add_write_counts(total: dict[str, int], counts: dict[str, int]) -> None:
 
 @dataclass(frozen=True)
 class OfferingRecord:
-    """Normalized CVC record. The DB writer consumes these directly."""
     college_name: str
     prefix: str
     number: str
@@ -88,48 +82,40 @@ class SubjectCrawl:
     no_matching_sessions: int = 0
 
 
-_CARD_SPLIT = re.compile(r'<div class="course border-gray-400[^"]*"', re.IGNORECASE)
-
-_COLLEGE_RE = re.compile(
-    r'<div class="font-semibold text-sm">\s*([^<]+?)\s*</div>',
-    re.IGNORECASE | re.DOTALL,
-)
-_LINK_RE = re.compile(
-    r'<a[^>]*class="course-details-link[^"]*"[^>]*href="([^"]+)"[^>]*>\s*([^<]+?)\s*</a>',
-    re.IGNORECASE | re.DOTALL,
-)
 _TITLE_TOKEN_RE = re.compile(r'^([A-Z][A-Z&/.]*)\s*([0-9]+[A-Z]*)(?=\s|$)')
 
 
+def _as_soup(html: str | BeautifulSoup) -> BeautifulSoup:
+    return html if isinstance(html, BeautifulSoup) else BeautifulSoup(html, "html.parser")
+
+
 def parse_search_html(
-    html: str,
+    html: str | BeautifulSoup,
     *,
     term_code: str,
     modality: str,
 ) -> SearchPage:
-    """Extract offerings and distinguish absent sessions from malformed cards."""
-    chunks = _CARD_SPLIT.split(html)
-    result = SearchPage([], len(chunks) - 1, 0, [])
-    for chunk in chunks[1:]:
-        if "No upcoming sessions matching your filter" in chunk:
+    cards = _as_soup(html).select("div.course.border-gray-400")
+    result = SearchPage([], len(cards), 0, [])
+    for card in cards:
+        if "No upcoming sessions matching your filter" in card.get_text():
             result.no_matching_sessions += 1
             continue
-        college_m = _COLLEGE_RE.search(chunk)
-        link_m = _LINK_RE.search(chunk)
-        if not (college_m and link_m):
+        college_el = card.select_one("div.font-semibold.text-sm")
+        link_el = card.select_one("a.course-details-link[href]")
+        if not (college_el and link_el):
             result.unparseable.append("missing college or course link")
             continue
-        college = unescape(college_m.group(1))
-        href = unescape(link_m.group(1))
-        title_text = unescape(link_m.group(2))
+        college = college_el.get_text(strip=True)
+        href = str(link_el["href"]).strip()
+        title_text = link_el.get_text(strip=True)
         token = _TITLE_TOKEN_RE.match(title_text.upper())
         if not token:
             result.unparseable.append(title_text)
             continue
         prefix, number = token.group(1), token.group(2)
-        source_ref = href.split("?", 1)[0] if href.startswith("http") else (
-            CVC_BASE_URL + href.split("?", 1)[0]
-        )
+        base_href = href.split("?", 1)[0]
+        source_ref = base_href if base_href.startswith("http") else CVC_BASE_URL + base_href
         result.records.append(OfferingRecord(
             college_name=college,
             prefix=prefix,
@@ -141,47 +127,29 @@ def parse_search_html(
     return result
 
 
-def has_next_page(html: str) -> bool:
-    """Return whether CVC rendered an enabled pagination next link."""
-    return bool(re.search(r'<a\b[^>]*\brel=["\']next["\']', html, re.IGNORECASE))
+def has_next_page(html: str | BeautifulSoup) -> bool:
+    return _as_soup(html).select_one('a[rel~="next"]') is not None
 
 
-def advertised_last_page(html: str) -> int | None:
-    """Return CVC's last advertised result page, when its pager exposes one."""
-    page_numbers = [int(value) for value in re.findall(r"[?&]page=(\d+)", html)]
+def advertised_last_page(html: str | BeautifulSoup) -> int | None:
+    page_numbers = [
+        int(value)
+        for link in _as_soup(html).select("a[href]")
+        for value in parse_qs(urlsplit(str(link["href"])).query).get("page", [])
+        if value.isdecimal()
+    ]
     return max(page_numbers, default=None)
 
 
-class _SessionNameParser(HTMLParser):
-    """Extract the terms CVC currently exposes in its search filters."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.session_names: set[str] = set()
-
-    def handle_starttag(
-        self, tag: str, attrs: list[tuple[str, str | None]]
-    ) -> None:
-        if tag != "input":
-            return
-        values = dict(attrs)
-        if values.get("name") != "filter[session_names][]":
-            return
-        value = (values.get("value") or "").strip()
-        if value:
-            self.session_names.add(value)
-
-
-def parse_session_names(html: str) -> set[str]:
-    """Return session labels such as ``{"Summer 2026", "Fall 2026"}``."""
-    parser = _SessionNameParser()
-    parser.feed(html)
-    return parser.session_names
+def parse_session_names(html: str | BeautifulSoup) -> set[str]:
+    return {
+        value
+        for el in _as_soup(html).select('input[name="filter[session_names][]"]')
+        if (value := str(el.get("value") or "").strip())
+    }
 
 
 class _RateLimiter:
-    """Space requests across threads, slowing down whenever CVC returns 429."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._interval = THROTTLE_S
@@ -227,12 +195,7 @@ class CVCClient:
         self.close()
 
     def available_session_names(self) -> set[str] | None:
-        """Fetch the term labels currently advertised by CVC.
-
-        ``None`` means discovery failed, in which case callers should retain
-        their requested terms rather than interpreting the failure as an empty
-        catalog.
-        """
+        """Returns None on discovery failure so callers keep requested terms instead of treating it as empty."""
         self._limiter.wait()
         params = [
             ("filter[search_type]", "open_search"),
@@ -256,7 +219,6 @@ class CVCClient:
         return sessions
 
     def _get_with_retries(self, url: str, *, params: list[tuple[str, str]], page: int) -> httpx.Response:
-        """Retry transient CVC HTTP failures."""
         last_error: httpx.HTTPError | None = None
         for attempt in range(1, CVC_MAX_RETRIES + 1):
             delay = 2 ** (attempt - 1)
@@ -299,7 +261,6 @@ class CVCClient:
         subject: str,
         page: int = 1,
     ) -> str | None:
-        """GET one page of CVC search results. Returns HTML text or None on error."""
         params = [
             ("filter[search_type]", "open_search"),
             ("filter[search_all_universities]", "false"),
@@ -338,7 +299,6 @@ def write_offerings(
     staging: bool = False,
     lookups: OfferingLookups | None = None,
 ) -> dict[str, int]:
-    """Upsert records. `term` must already be in the terms table."""
     counts = _empty_write_counts()
     term_id = db.get_term_id_by_code(conn, term.code)
     if term_id is None:
@@ -436,7 +396,6 @@ def _publish_staged_offerings(
     source: str,
     term_ids: list[int],
 ) -> None:
-    """Atomically replace selected terms with their staged offerings."""
     with conn:
         db.clear_offerings(conn, source=source, term_ids=term_ids)
         conn.execute(
@@ -456,7 +415,6 @@ def _validate_staged_offerings(
     term_ids: list[int],
     allow_small_refresh: bool,
 ) -> None:
-    """Reject empty or implausibly small crawls before replacing live data."""
     term_marks = ",".join("?" for _ in term_ids)
     staged_count = conn.execute(
         "SELECT COUNT(*) FROM cvc_offerings_staging WHERE source = ?",
@@ -492,11 +450,7 @@ def ensure_term(conn: sqlite3.Connection, term: Term) -> int:
 
 
 def ccc_subject_prefixes(conn: sqlite3.Connection) -> list[str]:
-    """CCC subject prefixes worth searching, one per distinct CVC query.
-
-    Only articulated prefixes matter, but an empty reverse_index means
-    articulations were never loaded, so every CCC prefix is returned.
-    """
+    """Return articulated CCC prefixes, or all CCC prefixes when reverse_index is empty."""
     rows = conn.execute(
         """SELECT DISTINCT UPPER(c.prefix) AS p
            FROM courses c
@@ -566,7 +520,7 @@ def _fetch_subject(
     subject: str,
     stop: threading.Event,
 ) -> SubjectCrawl:
-    """Fetch every page of one search. Runs on worker threads, so it never touches SQLite."""
+    """Runs on worker threads; must not touch SQLite."""
     crawl = SubjectCrawl([])
     last_page = 0
     for page in range(1, MAX_PAGES_PER_QUERY + 1):
@@ -579,7 +533,8 @@ def _fetch_subject(
                 f"{term.code}/{modality} subject={subject} page={page}; "
                 "existing offerings were preserved"
             )
-        parsed = parse_search_html(html, term_code=term.code, modality=modality)
+        soup = BeautifulSoup(html, "html.parser")
+        parsed = parse_search_html(soup, term_code=term.code, modality=modality)
         if parsed.card_count == 0:
             return crawl
         if parsed.unparseable:
@@ -591,8 +546,8 @@ def _fetch_subject(
         crawl.records.extend(parsed.records)
         crawl.pages += 1
         crawl.no_matching_sessions += parsed.no_matching_sessions
-        last_page = max(last_page, advertised_last_page(html) or 0)
-        if page == last_page or not has_next_page(html):
+        last_page = max(last_page, advertised_last_page(soup) or 0)
+        if page == last_page or not has_next_page(soup):
             return crawl
     raise RuntimeError(
         "CVC refresh hit the pagination safety cap at "
@@ -608,7 +563,6 @@ def _stage_live_offerings(
     lookups: OfferingLookups,
     workers: int,
 ) -> dict[str, int]:
-    """Crawl on worker threads while this thread performs every SQLite write."""
     totals = _empty_write_counts()
     stop = threading.Event()
     with CVCClient() as client:

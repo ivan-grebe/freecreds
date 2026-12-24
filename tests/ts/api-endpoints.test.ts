@@ -1,16 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { buildCourseResponse } from "../../functions/api/courses";
-import { onRequestGet as getStatus } from "../../functions/api/status";
+import worker from "../../src/api/index";
+import { buildCourseResponse } from "../../src/api/courses";
 import {
   buildReverseResponse,
   matchingBundleModality,
-  onRequestGet as getReverse,
   parseCompanionIds,
   parseQuery,
   type ReverseQuery,
-} from "../../functions/api/reverse";
-import { latestIngestVersion } from "../../functions/_shared/ingest-version";
+} from "../../src/api/reverse";
+import { latestIngestVersion } from "../../src/api/shared/ingest-version";
 import { createTestDatabase } from "./d1-sqlite";
 
 const query: ReverseQuery = {
@@ -142,14 +141,14 @@ describe("D1 API queries executed against SQLite", () => {
 
   it("rejects malformed and excessive term filters", async () => {
     const invalid = parseQuery(new Request(
-      "https://freecreds.pages.dev/api/reverse"
+      "https://freecreds.sillycorp.workers.dev/api/reverse"
       + "?university=CSUFULL&prefix=MATH&number=170A&term=BAD",
     ));
     expect(invalid).toBeInstanceOf(Response);
     expect((invalid as Response).status).toBe(400);
 
     const excessive = parseQuery(new Request(
-      "https://freecreds.pages.dev/api/reverse"
+      "https://freecreds.sillycorp.workers.dev/api/reverse"
       + "?university=CSUFULL&prefix=MATH&number=170A"
       + "&term=FA26&term=WI27&term=SP27&term=SU27&term=FA27",
     ));
@@ -191,19 +190,38 @@ describe("D1 API queries executed against SQLite", () => {
       },
     });
     const pending: Promise<unknown>[] = [];
-    const get = () => getReverse({
-      env: { DB: database.db },
-      request: new Request(
-        "https://freecreds.pages.dev/api/reverse?university=CSUFULL&prefix=MATH&number=170A",
-      ),
+    const ctx = {
       waitUntil: (promise: Promise<unknown>) => pending.push(promise),
-    } as unknown as Parameters<typeof getReverse>[0]);
+    } as unknown as ExecutionContext;
+    const get = () => worker.fetch(
+      new Request(
+        "https://freecreds.sillycorp.workers.dev/api/reverse?university=CSUFULL&prefix=MATH&number=170A",
+      ),
+      { DB: database.db },
+      ctx,
+    );
 
     expect((await get()).headers.get("x-freecreds-cache")).toBe("MISS");
     await Promise.all(pending);
     const prepare = vi.spyOn(database.db, "prepare");
     expect((await get()).headers.get("x-freecreds-cache")).toBe("HIT");
     expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it("enforces HTTP methods and 404s on API routes", async () => {
+    const ctx = { waitUntil: () => {} } as unknown as ExecutionContext;
+    const env = { DB: database.db };
+
+    const head = await worker.fetch(new Request("https://example.test/api/terms", { method: "HEAD" }), env, ctx);
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+
+    const post = await worker.fetch(new Request("https://example.test/api/terms", { method: "POST" }), env, ctx);
+    expect(post.status).toBe(405);
+    expect(post.headers.get("allow")).toBe("GET, HEAD");
+
+    const missing = await worker.fetch(new Request("https://example.test/api/nope"), env, ctx);
+    expect(missing.status).toBe(404);
   });
 
   it("reports the latest successful refresh, ignoring newer failures", async () => {
@@ -213,9 +231,11 @@ describe("D1 API queries executed against SQLite", () => {
         ('latest', 'cvc', 'completed', 'test', '2026-07-15', '2026-07-15T10:00:00Z'),
         ('failed', 'cvc', 'failed', 'test', '2026-08-01', '2026-08-01T10:00:00Z');
     `);
-    const response = await getStatus({
-      env: { DB: database.db },
-    } as Parameters<typeof getStatus>[0]);
+    const response = await worker.fetch(
+      new Request("https://example.test/api/status"),
+      { DB: database.db },
+      { waitUntil: () => {} } as unknown as ExecutionContext,
+    );
     expect((await response.json()).updated_at).toEqual({
       assist: null,
       cvc: "2026-07-15T10:00:00Z",

@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+
+Sitemap: https://freecreds.sillycorp.workers.dev/sitemap.xml

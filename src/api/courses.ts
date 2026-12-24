@@ -1,6 +1,6 @@
-import type { CourseRow, InstitutionRow } from "../_shared/api-types";
-import { allRows } from "../_shared/d1";
-import { latestIngestVersion } from "../_shared/ingest-version";
+import type { CourseRow, InstitutionRow } from "./shared/api-types";
+import { allRows } from "./shared/d1";
+import { latestIngestVersion } from "./shared/ingest-version";
 import {
   cachedResponse,
   error,
@@ -8,11 +8,15 @@ import {
   json,
   requireStringParam,
   UNIVERSITY_PARAM,
-} from "../_shared/http";
+} from "./shared/http";
 
 const COURSE_LIST_CACHE_SECONDS = 60 * 60 * 24;
 
-export const onRequestGet: PagesFunction<Env> = async ({ env, request, waitUntil }) => {
+export async function handleCourses(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
   const url = new URL(request.url);
   const university = requireStringParam(url, "university", UNIVERSITY_PARAM);
   if (university instanceof Response) {
@@ -22,11 +26,11 @@ export const onRequestGet: PagesFunction<Env> = async ({ env, request, waitUntil
 
   return cachedResponse(
     `courses/${encodeURIComponent(version)}/${encodeURIComponent(university)}`,
-    waitUntil,
+    (promise) => ctx.waitUntil(promise),
     COURSE_LIST_CACHE_SECONDS,
     () => buildCourseResponse(env, university),
   );
-};
+}
 
 export async function buildCourseResponse(env: Env, university: string): Promise<Response> {
   const uni = await env.DB.prepare(

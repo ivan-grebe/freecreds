@@ -6,7 +6,6 @@ CREATE TABLE IF NOT EXISTS institutions (
   category TEXT NOT NULL CHECK(category IN ('CCC','CSU','UC','AICCU')),
   term_type TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_inst_code ON institutions(code);
 CREATE INDEX IF NOT EXISTS idx_inst_code_nocase
   ON institutions(code COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_inst_category ON institutions(category);
@@ -58,9 +57,6 @@ CREATE TABLE IF NOT EXISTS reverse_index (
 CREATE INDEX IF NOT EXISTS idx_reverse_receiving_year_cc ON reverse_index(
   receiving_course_id, academic_year_id, sending_cc_id
 );
-CREATE INDEX IF NOT EXISTS idx_reverse_sending ON reverse_index(
-  sending_cc_id, academic_year_id
-);
 
 CREATE TABLE IF NOT EXISTS terms (
   id INTEGER PRIMARY KEY,
@@ -85,10 +81,10 @@ CREATE TABLE IF NOT EXISTS class_offerings (
   fetched_at TEXT NOT NULL,
   UNIQUE(institution_id, prefix, number, term_id, source_ref)
 );
-CREATE INDEX IF NOT EXISTS idx_offerings_course
-  ON class_offerings(course_id, term_id);
 CREATE INDEX IF NOT EXISTS idx_offerings_source_term
   ON class_offerings(source, term_id);
+CREATE INDEX IF NOT EXISTS idx_offerings_term_lookup
+  ON class_offerings(term_id, institution_id, prefix, number);
 
 CREATE TABLE IF NOT EXISTS ingest_jobs (
   id TEXT PRIMARY KEY,

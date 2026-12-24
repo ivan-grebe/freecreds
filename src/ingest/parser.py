@@ -1,29 +1,8 @@
-"""Parse an ASSIST AllDepartments agreement payload into normalized records.
+"""Parse ASSIST agreement payloads into normalized records.
 
-The ASSIST API returns `articulations` as a stringified JSON blob containing
-a list of {name, articulations[]} department sections. Each inner articulation
-has a receiving-side entity (Course or Series) and a sendingArticulation tree
-describing what satisfies it.
-
-The sending tree semantics:
-  sendingArticulation.items[]         → CourseGroup list (implicit OR between
-                                         adjacent groups unless overridden by
-                                         courseGroupConjunctions)
-  courseGroup.items[]                 → Course list within the group
-  courseGroup.courseConjunction       → "And" | "Or" (how to combine the
-                                         courses inside this group)
-
-A group of 1 course → standalone equivalent (single course satisfies).
-A group of N courses with "And" → bundle (all N required together).
-A group of N courses with "Or" → flatten; each course is a standalone option.
-
-Series-typed receiving articulations represent an AND/OR bundle on the
-*receiving* side (e.g. UCR's BIOL 5A + BIOL 5LA treated as a single
-transfer unit). We fan them out: one ParsedArticulation per course in
-the series, sharing the same sending tree. That way a search for any
-member course surfaces the sending CC. The nuance that taking the
-sending course also yields credit for the other series members is
-not surfaced in the UI today.
+`articulations` is a stringified JSON list of department sections containing
+Course or Series entries. Inside `sendingArticulation.items[]`, groups are
+implicit ORs; courses within a group combine via `courseConjunction`.
 """
 from __future__ import annotations
 
@@ -57,22 +36,11 @@ class ParsedArticulation:
     sending_groups: list[SendingGroup] = field(default_factory=list)
     no_articulation_reason: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
-    # For AllMajors-sourced payloads, the specific major (e.g. "Biology, BS")
-    # that this articulation belongs to, derived from the templateAssets
-    # mapping in the normalizer. None for AllDepartments entries or when
-    # the cell lookup couldn't resolve a major.
     source_major: str | None = None
-    # Other receiving courses bundled with this one on the university side
-    # (populated when the articulation came from a Series fan-out). Taking
-    # any sending course in this articulation also yields credit for these
-    # siblings. Empty for ordinary Course-type articulations.
     receiving_siblings: list[CourseRef] = field(default_factory=list)
 
 
 def _course_ref(obj: dict[str, Any]) -> CourseRef | None:
-    """Build a CourseRef from a course dict. Returns None on missing key
-    fields rather than raising — malformed entries are skipped.
-    """
     cpid = obj.get("courseIdentifierParentId")
     if cpid is None:
         return None
@@ -125,11 +93,6 @@ def _no_art_label(sa: dict[str, Any]) -> str | None:
 
 
 def iter_parsed_articulations(agreement_payload: dict[str, Any]) -> Iterator[ParsedArticulation]:
-    """Yield one ParsedArticulation per Course-type receiving articulation.
-
-    Accepts the raw dict returned by AssistClient.get_agreement() (the
-    `result` field already unwrapped).
-    """
     raw_arts = agreement_payload.get("articulations")
     if isinstance(raw_arts, str):
         arts = json.loads(raw_arts)
@@ -145,7 +108,6 @@ def iter_parsed_articulations(agreement_payload: dict[str, Any]) -> Iterator[Par
                 yield from _yield_course_articulation(a)
             elif atype == "Series":
                 yield from _yield_series_articulation(a)
-            # Other receiving types (if any) are still skipped.
 
 
 def _yield_course_articulation(a: dict[str, Any]) -> Iterator[ParsedArticulation]:
@@ -175,11 +137,7 @@ def _yield_course_articulation(a: dict[str, Any]) -> Iterator[ParsedArticulation
 
 
 def _yield_series_articulation(a: dict[str, Any]) -> Iterator[ParsedArticulation]:
-    """Fan out a Series (receiving-side AND/OR bundle) into one
-    ParsedArticulation per member course. Cross-listed aliases are
-    attributed to the specific series course they alias, via the
-    `seriesCourseId` GUID on each visibleCrossListedCourses entry.
-    """
+    """Fan out a Series into one record per member, matching cross-listed aliases by seriesCourseId."""
     series = a.get("series") or {}
     series_courses = series.get("courses") or []
     if not series_courses:
@@ -198,7 +156,6 @@ def _yield_series_articulation(a: dict[str, Any]) -> Iterator[ParsedArticulation
     no_art = _no_art_label(sa) if not groups else None
     source_major = a.get("_source_major")
 
-    # Pre-resolve all series members; we need to know siblings per member.
     resolved: list[tuple[dict[str, Any], CourseRef]] = []
     for c in series_courses:
         recv = _course_ref(c)
@@ -219,8 +176,6 @@ def _yield_series_articulation(a: dict[str, Any]) -> Iterator[ParsedArticulation
         )
 
 
-# --- Reverse-index derivation ---
-
 @dataclass
 class ReverseRow:
     receiving_course_parent_id: int
@@ -230,15 +185,6 @@ class ReverseRow:
 
 
 def build_reverse_rows(parsed: ParsedArticulation) -> list[ReverseRow]:
-    """Given a parsed articulation, emit reverse-index rows for every
-    sending course. Each row references courses by stable
-    courseIdentifierParentId; callers resolve to DB ids.
-
-    Rules:
-      - group conjunction "Single" or "Or" → each course is standalone
-      - group conjunction "And" → each course is bundled; companions list
-        the other courses in the same group
-    """
     rows: list[ReverseRow] = []
     recv_id = parsed.receiving_course.course_identifier_parent_id
     for grp in parsed.sending_groups:

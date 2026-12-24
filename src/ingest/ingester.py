@@ -1,11 +1,3 @@
-"""Orchestrate fetch → parse → store.
-
-Single target:
-    python -m freecreds.ingester --university CSUFULL
-
-Every CSU + UC + AICCU target in one go (slow — run in a fresh shell):
-    python -m freecreds.ingester --all
-"""
 from __future__ import annotations
 
 import argparse
@@ -63,21 +55,7 @@ def _format_counts(counts: dict[str, int]) -> str:
 def _find_all_summary_agreements(
     client: AssistClient, receiving_id: int, sending_id: int, year_id: int
 ) -> list[tuple[str, str]]:
-    """Locate every summary agreement key that covers articulations for a
-    (target, CCC, year) triple. Returns a list of (key, schema_name) pairs
-    where schema_name is "AllDepartments" or "AllMajors". An empty list
-    means no summaries exist for this pair.
-
-    CSU/UC targets usually publish both: "AllDepartments" covers the
-    cross-department view, while "AllMajors" covers per-major pathways
-    that can differ (a major may accept a single course where the
-    department summary requires a bundle, or vice versa). AICCU targets
-    typically publish only "AllMajors".
-
-    We read both and the downstream ingest stores them side-by-side with
-    their source tag, so the reverse-lookup layer can show each distinct
-    articulation path and which view(s) produced it.
-    """
+    """Fetch both AllDepartments and AllMajors keys; pathways can differ and AICCU often has only AllMajors."""
     summaries: list[tuple[str, str]] = []
     report_types = (
         ("Department", "AllDepartments"),
@@ -112,14 +90,7 @@ def _course_cell_ids(node: Any) -> set[str]:
 
 
 def _build_cell_to_major_map(template_assets: Any) -> dict[str, str]:
-    """Walk the AllMajors `templateAssets` tree to build a mapping from
-    articulation `templateCellId` → specific major name.
-
-    templateAssets is a list of `{name, templateAssets: [...]}` — one entry
-    per major. Each major's nested assets eventually contain course cells
-    with an `id` (the templateCellId referenced by per-articulation entries).
-    We collect every such id and tag it with its containing major.
-    """
+    """Map AllMajors templateCellId values from nested templateAssets entries to their major name."""
     result: dict[str, str] = {}
     if isinstance(template_assets, str):
         try:
@@ -136,26 +107,12 @@ def _build_cell_to_major_map(template_assets: Any) -> dict[str, str]:
         if not name:
             continue
         for cid in _course_cell_ids(major.get("templateAssets") or []):
-            # If a cell appears in multiple majors, the first wins. Rare in
-            # practice; the pay-per-major entries are usually distinct.
             result.setdefault(cid, name)
     return result
 
 
 def _normalize_majors_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Reshape an AllMajors payload into the AllDepartments shape the parser
-    expects, *and* tag each articulation with its specific major.
-
-    AllDepartments body (stringified): `[{name, articulations: [entry, ...]}]`
-    AllMajors body     (stringified):  `[{templateCellId, articulation: entry, ...}]`
-
-    We unwrap each `articulation` field, inject `_source_major` on the inner
-    dict using the `templateCellId` → major-name map derived from
-    `templateAssets`, and wrap the whole flat list in one synthetic container.
-    Articulations whose cell isn't found in any major's asset tree are left
-    with `_source_major = None` (they fall back to the generic "AllMajors"
-    tag at ingest time).
-    """
+    """Reshape flat AllMajors entries into AllDepartments layout and attach `_source_major` via templateCellId."""
     raw = payload.get("articulations")
     if not isinstance(raw, str):
         return payload
@@ -188,7 +145,6 @@ def _normalize_majors_payload(payload: dict[str, Any]) -> dict[str, Any]:
 def _upsert_all_institutions(
     conn: sqlite3.Connection, institutions: list[dict[str, Any]]
 ) -> dict[int, int]:
-    """Upsert every institution. Returns a map from ASSIST id → DB id."""
     mapping: dict[int, int] = {}
     for inst in institutions:
         cat = inst.get("category")
@@ -317,9 +273,6 @@ def _ingest_one_agreement(
     course_cache: CourseCache,
     source_context: str = "AllDepartments",
 ) -> dict[str, int]:
-    """Persist a single summary agreement payload (either AllDepartments or
-    an AllMajors-normalized-to-department shape). Returns counts.
-    """
     counts = _empty_counts()
 
     for parsed in iter_parsed_articulations(agreement_payload):
@@ -481,9 +434,7 @@ def _ingest_university_from_context(
     totals = _empty_counts()
     course_cache: CourseCache = {}
     summary_count = 0
-    # Keep the previous published snapshot until every agreement for this
-    # university has been fetched and written successfully. sqlite3 rolls the
-    # entire block back if any request, parse, or write fails.
+    # Roll back the entire university replacement if any fetch, parse, or write fails.
     with conn:
         log.info("Replacing articulation data for %s/%d", university_code, year_id)
         db.clear_articulation_data(conn, uni_db_id, year_id)
@@ -599,12 +550,7 @@ def ingest_all_targets(
     db_path: Path = db.DEFAULT_DB_PATH,
     categories: tuple[str, ...] = DEFAULT_TARGET_CATEGORIES,
 ) -> dict[str, list[str]]:
-    """Run ingest_university for every target in the requested categories.
-
-    Resilient to per-target errors: a target that fails (e.g. no published
-    agreements, transient network error) is logged and skipped; the loop
-    keeps going. Returns {"succeeded": [...], "failed": [...]}.
-    """
+    """Ingest each target independently, returning {"succeeded": [...], "failed": [...]}."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     log.info("Fetching institution list from ASSIST...")
@@ -626,7 +572,6 @@ def ingest_all_targets(
                 code = (inst.get("code") or "").strip()
                 if code:
                     targets.append((cat_name, code))
-            # Stable, predictable order: category then code.
             targets.sort()
 
             by_cat = {c: sum(1 for cc, _ in targets if cc == c) for c in sorted(wanted)}

@@ -3,7 +3,7 @@ import globals from "globals";
 
 export default [
   {
-    files: ["src/frontend/**/*.js"],
+    files: ["src/web/**/*.js"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "module",

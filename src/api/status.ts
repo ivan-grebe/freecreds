@@ -1,11 +1,11 @@
-import { type Env, json } from "../_shared/http";
+import { type Env, json } from "./shared/http";
 
 interface RefreshRow {
   kind: "assist" | "cvc";
   last_updated: string;
 }
 
-export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
+export async function handleStatus(_request: Request, env: Env): Promise<Response> {
   const result = await env.DB.prepare(`
     SELECT kind, MAX(finished_at) AS last_updated
     FROM ingest_jobs
@@ -18,4 +18,4 @@ export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
   return json({ updated_at: updatedAt }, {
     headers: { "cache-control": "public, max-age=300" },
   });
-};
+}

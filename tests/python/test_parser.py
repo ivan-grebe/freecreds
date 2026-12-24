@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from freecreds.parser import (
+from ingest.parser import (
     build_reverse_rows,
     iter_parsed_articulations,
 )
@@ -70,7 +70,7 @@ def _sa_or_alternatives(courses):
         "noArticulationReason": None,
         "items": [
             {
-                "courseConjunction": "And",  # single course per group → treated Single
+                "courseConjunction": "And",
                 "items": [_course(*c)],
                 "type": "CourseGroup",
             }
@@ -172,9 +172,6 @@ def test_cross_listed_receiving_captured():
 
 
 def test_series_fans_out_to_each_member_course():
-    """A Series receiving side (UCR BIOL 5A + BIOL 5LA ← BIOL 150)
-    fans out into one ParsedArticulation per member course, all sharing
-    the same sending tree."""
     series_courses = [
         dict(_course(71, "BIOL", "5A"), id="guid-a"),
         dict(_course(72, "BIOL", "5LA"), id="guid-la"),
@@ -190,7 +187,6 @@ def test_series_fans_out_to_each_member_course():
     assert len(parsed) == 2
     recv_parents = {p.receiving_course.course_identifier_parent_id for p in parsed}
     assert recv_parents == {71, 72}
-    # Both share the same sending side (one CC course satisfies the bundle).
     for p in parsed:
         assert len(p.sending_groups) == 1
         assert [c.course_identifier_parent_id for c in p.sending_groups[0].courses] == [99]
@@ -199,9 +195,6 @@ def test_series_fans_out_to_each_member_course():
 
 
 def test_series_cross_listed_attributed_by_series_course_id():
-    """visibleCrossListedCourses on a Series carry seriesCourseId pointing
-    to which series member they alias. Each alias must land on its own
-    ParsedArticulation, not all of them."""
     series_courses = [
         dict(_course(81, "HIST", "170A"), id="guid-a"),
         dict(_course(82, "AFAM", "190"), id="guid-b"),

@@ -1,14 +1,4 @@
-"""Term math and canonical codes.
-
-Canonical code format: SEASON + YY (e.g. "FA26" = Fall 2026).
-
-CCC-term conventions:
-- Semester colleges: Fall, Spring, (sometimes Winter intersession), Summer
-- Quarter colleges: Fall, Winter, Spring, Summer
-
-We emit a single canonical sequence (the union). The 4-term dropdown shown
-in the UI is based on the current calendar date.
-"""
+"""Canonical term codes (SEASON+YY) spanning semester and quarter calendars."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -19,10 +9,10 @@ SEASON_LABELS = {"SP": "Spring", "SU": "Summer", "FA": "Fall", "WI": "Winter"}
 
 @dataclass(frozen=True)
 class Term:
-    code: str       # "FA26"
-    label: str      # "Fall 2026"
-    season: str     # "Fall"
-    year: int       # 2026
+    code: str
+    label: str
+    season: str
+    year: int
 
 
 def _make(season_abbr: str, year: int) -> Term:
@@ -36,13 +26,6 @@ def _make(season_abbr: str, year: int) -> Term:
 
 
 def current_term(today: date) -> Term:
-    """Return the term currently considered 'active' for planning purposes.
-
-    Rough US academic calendar heuristic:
-      Jan-May  → Spring
-      Jun-Jul  → Summer
-      Aug-Dec  → Fall
-    """
     m = today.month
     if m <= 5:
         return _make("SP", today.year)
@@ -52,18 +35,13 @@ def current_term(today: date) -> Term:
 
 
 def next_term(t: Term) -> Term:
-    """Return the term immediately following `t` in a generic academic sequence:
-    Spring → Summer → Fall → Winter → (next year) Spring.
-    Winter is included so quarter colleges and CCCs that run a real Winter
-    intersession are represented in the upcoming-terms dropdown.
-    """
+    """Includes Winter to cover quarter colleges and Winter intersessions."""
     if t.season == "Spring":
         return _make("SU", t.year)
     if t.season == "Summer":
         return _make("FA", t.year)
     if t.season == "Fall":
         return _make("WI", t.year + 1)
-    # Winter → Spring of the same year
     return _make("SP", t.year)
 
 
@@ -77,7 +55,6 @@ def upcoming_terms(today: date, count: int = 4) -> list[Term]:
 
 
 def parse_code(code: str) -> Term:
-    """Parse a canonical code like 'FA26' back into a Term. Assumes 20xx."""
     code = code.strip().upper()
     if len(code) != 4 or code[:2] not in SEASON_LABELS:
         raise ValueError(f"Invalid term code: {code!r}")

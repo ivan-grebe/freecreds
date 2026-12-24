@@ -1,5 +1,6 @@
 export interface Env {
   DB: D1Database;
+  ASSETS?: Fetcher;
 }
 
 interface JsonError {
@@ -39,8 +40,7 @@ export async function cachedResponse(
   }
 
   const headers = new Headers(response.headers);
-  // Browsers revalidate promptly, while Cloudflare can retain the versioned
-  // response for longer. Ingestion timestamps are part of API cache keys.
+  // Short browser cache; edge retains longer because keys include ingest timestamps.
   headers.set("cache-control", `public, max-age=300, s-maxage=${ttlSeconds}`);
   headers.set("x-freecreds-cache", "MISS");
   const cacheable = new Response(response.body, {

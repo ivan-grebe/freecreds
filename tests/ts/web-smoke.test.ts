@@ -4,10 +4,10 @@ import { resolve } from "node:path";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-describe("frontend browser smoke test", () => {
+describe("web browser smoke test", () => {
   beforeEach(() => {
     vi.resetModules();
-    const html = readFileSync(resolve("src/frontend/index.html"), "utf8")
+    const html = readFileSync(resolve("src/web/index.html"), "utf8")
       .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
       .replace(/<link\b[^>]*rel="stylesheet"[^>]*>/gi, "");
     document.open();
@@ -55,7 +55,7 @@ describe("frontend browser smoke test", () => {
   });
 
   async function chooseCourse() {
-    await import("../../src/frontend/scripts/app.js");
+    await import("../../src/web/scripts/app.js");
     const university = document.querySelector<HTMLInputElement>("#uni-input")!;
     await vi.waitFor(() => expect(university.disabled).toBe(false));
     university.focus();
@@ -107,9 +107,9 @@ describe("frontend browser smoke test", () => {
     const root = document.documentElement;
     localStorage.setItem("theme", "dark");
     try {
-      await import("../../src/frontend/scripts/theme-init.js");
+      await import("../../src/web/scripts/theme-init.js");
       expect(root.getAttribute("data-effective-theme")).toBe("dark");
-      await import("../../src/frontend/scripts/app.js");
+      await import("../../src/web/scripts/app.js");
       document.querySelector<HTMLButtonElement>("#theme-toggle")!.click();
       expect(root.getAttribute("data-effective-theme")).toBe("light");
       expect(localStorage.getItem("theme")).toBe("light");

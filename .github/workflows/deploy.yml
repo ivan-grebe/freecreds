@@ -15,9 +15,7 @@ permissions:
 
 jobs:
   deploy:
-    # `branches` matches the head branch name, so a fork PR from its own `main` also
-    # triggers this; require a push. The SHA check stops an out-of-order or re-run CI
-    # from rolling production back to an older commit.
+    # `branches` matches head branch, so require push; SHA check blocks stale CI re-runs.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -60,14 +58,14 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: npm run check
 
-      - name: Apply database migrations
+      - name: Apply database schema
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: npm run cf:db:schema
 
-      - name: Deploy Pages site
+      - name: Deploy Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npm run cf:deploy -- --branch=main
+        run: npm run cf:deploy

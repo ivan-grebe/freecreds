@@ -5,7 +5,7 @@ import {
   json,
   parseBooleanParam,
   requireStringParam,
-} from "../../functions/_shared/http";
+} from "../../src/api/shared/http";
 
 describe("HTTP helpers", () => {
   afterEach(() => vi.unstubAllGlobals());

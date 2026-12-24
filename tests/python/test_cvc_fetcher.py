@@ -7,8 +7,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from freecreds import cvc_fetcher, db
-from freecreds.cvc_fetcher import (
+from ingest import cvc_fetcher, db
+from ingest.cvc_fetcher import (
     CVC_HOME_UNIVERSITY_ID,
     CVCClient,
     OfferingRecord,
@@ -19,7 +19,7 @@ from freecreds.cvc_fetcher import (
     parse_session_names,
     write_offerings,
 )
-from freecreds.terms import parse_code
+from ingest.terms import parse_code
 
 CARD_HTML = """
 <div id="search-results">

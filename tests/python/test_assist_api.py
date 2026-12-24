@@ -6,7 +6,7 @@ import httpx
 import pytest
 import respx
 
-from freecreds import assist_api
+from ingest import assist_api
 
 
 @pytest.mark.parametrize("names", list(permutations([

@@ -2,6 +2,8 @@
 #    uv pip compile pyproject.toml --extra dev --python-version 3.10 --universal --output-file config/requirements-dev.lock
 anyio==4.14.2
     # via httpx
+beautifulsoup4==4.15.0
+    # via freecreds (pyproject.toml)
 certifi==2026.7.22
     # via
     #   httpcore
@@ -38,9 +40,12 @@ respx==0.23.1
     # via freecreds (pyproject.toml)
 ruff==0.16.0
     # via freecreds (pyproject.toml)
+soupsieve==4.1.6
+    # via beautifulsoup4
 tomli==2.4.1 ; python_full_version < '3.11'
     # via pytest
-typing-extensions==4.16.0 ; python_full_version < '3.13'
+typing-extensions==4.16.0
     # via
     #   anyio
+    #   beautifulsoup4
     #   exceptiongroup

@@ -1,4 +1,3 @@
-"""SQLite migrations and ingestion queries."""
 from __future__ import annotations
 
 import json
@@ -7,12 +6,11 @@ from collections.abc import Iterable
 from pathlib import Path
 
 DEFAULT_DB_PATH = Path("data/assist.db")
-MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
-LOCAL_MIGRATIONS_TABLE = "_freecreds_migrations"
+SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schema.sql"
 
-# ASSIST integer code → readable label.
 CATEGORY_MAP = {0: "CSU", 1: "UC", 2: "CCC", 5: "AICCU"}
 TERM_TYPE_MAP = {0: "Semester", 1: "Quarter", 2: "Trimester"}
+
 
 def connect(path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -23,48 +21,8 @@ def connect(path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
     return conn
 
 
-def _apply_migration(conn: sqlite3.Connection, migration: Path) -> None:
-    migration_name = migration.name.replace("'", "''")
-    script = migration.read_text(encoding="utf-8")
-    try:
-        conn.executescript(
-            f"BEGIN;\n{script}\n"
-            f"INSERT INTO {LOCAL_MIGRATIONS_TABLE} (name) "
-            f"VALUES ('{migration_name}');\nCOMMIT;"
-        )
-    except sqlite3.Error:
-        conn.rollback()
-        raise
-
-
 def init_db(conn: sqlite3.Connection) -> None:
-    migration_files = sorted(MIGRATIONS_DIR.glob("*.sql"))
-    if not migration_files:
-        raise RuntimeError(f"No database migrations found in {MIGRATIONS_DIR}")
-    initialized = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'institutions'"
-    ).fetchone()
-    migration_tracking = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (LOCAL_MIGRATIONS_TABLE,),
-    ).fetchone()
-    if initialized and not migration_tracking:
-        raise RuntimeError(
-            "Local database predates migration tracking. Delete it and regenerate "
-            "it with the ingestion command."
-        )
-    conn.execute(
-        f"CREATE TABLE IF NOT EXISTS {LOCAL_MIGRATIONS_TABLE} "
-        "(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-    )
-    applied = {
-        row[0] for row in conn.execute(f"SELECT name FROM {LOCAL_MIGRATIONS_TABLE}")
-    }
-
-    for migration in migration_files:
-        if migration.name in applied:
-            continue
-        _apply_migration(conn, migration)
+    conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
     conn.commit()
 
 
@@ -140,11 +98,7 @@ def insert_articulation(
     no_articulation_reason: str | None,
     source_context: str = "AllDepartments",
 ) -> int | None:
-    """Insert an articulation row. Returns the row id, or None if a
-    duplicate already exists (same receiving/sending/year/source_context).
-    Duplicates within a single source happen when a course appears in
-    multiple departments.
-    """
+    """Returns None on duplicate (e.g. a course listed in multiple departments)."""
     cur = conn.execute(
         """INSERT OR IGNORE INTO articulations
              (receiving_course_id, sending_cc_id, university_id,
@@ -291,9 +245,6 @@ def upsert_class_offerings(
 def clear_offerings(
     conn: sqlite3.Connection, source: str, term_ids: Iterable[int]
 ) -> None:
-    """Delete offerings from a given source for the given terms. Used to
-    make ingestion idempotent.
-    """
     term_id_list = list(term_ids)
     if not term_id_list:
         return
@@ -307,9 +258,6 @@ def clear_offerings(
 def clear_articulation_data(
     conn: sqlite3.Connection, university_id: int, academic_year_id: int
 ) -> None:
-    """Remove all articulation data for a university+year. Used to make
-    ingestion idempotent.
-    """
     conn.execute(
         """DELETE FROM reverse_index
            WHERE academic_year_id = ? AND receiving_course_id IN (

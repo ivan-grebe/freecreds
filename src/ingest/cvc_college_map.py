@@ -1,16 +1,7 @@
-"""Map from CVC Exchange college names/slugs back to ASSIST institution codes.
-
-CVC's UI identifies colleges by full display name (e.g. "Santa Monica
-College") or numeric `university_id` that is internal to Quottly. ASSIST
-uses short codes ("SMCC"). This module bridges the two.
-
-Populated incrementally. If a CVC record comes in with a name not in the
-map, `cvc_fetcher` logs a warning and skips it rather than guessing.
-"""
+"""Map normalized CVC college display names to ASSIST institution codes."""
 from __future__ import annotations
 
-# Keys are CVC display names lowercased with whitespace normalized.
-# Values are trimmed ASSIST codes as stored in institutions.code.
+# Lowercased, whitespace-normalized CVC display name -> trimmed institutions.code.
 NAME_TO_CODE: dict[str, str] = {
     "allan hancock college": "AHC",
     "american river college": "ARC",
@@ -134,7 +125,6 @@ NAME_TO_CODE: dict[str, str] = {
 
 
 def lookup(cvc_name: str) -> str | None:
-    """Return the ASSIST code for a CVC college name, or None if unknown."""
     if not cvc_name:
         return None
     key = " ".join(cvc_name.strip().lower().split())

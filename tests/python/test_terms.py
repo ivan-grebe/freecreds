@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from freecreds.terms import current_term, next_term, parse_code, upcoming_terms
+from ingest.terms import current_term, next_term, parse_code, upcoming_terms
 
 
 @pytest.mark.parametrize("day,expected_code,expected_season", [

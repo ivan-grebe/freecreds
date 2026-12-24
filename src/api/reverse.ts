@@ -5,13 +5,13 @@ import type {
   OfferingRow,
   ReverseIndexRow,
   TermRow,
-} from "../_shared/api-types";
+} from "./shared/api-types";
 import {
   allRows,
   chunks,
   placeholders,
   uniqueNumbers,
-} from "../_shared/d1";
+} from "./shared/d1";
 import {
   cachedResponse,
   error,
@@ -20,9 +20,9 @@ import {
   parseBooleanParam,
   requireStringParam,
   UNIVERSITY_PARAM,
-} from "../_shared/http";
-import { latestIngestVersion } from "../_shared/ingest-version";
-import { academicYearLabel, parseTermCode, upcomingTerms } from "../_shared/terms";
+} from "./shared/http";
+import { latestIngestVersion } from "./shared/ingest-version";
+import { academicYearLabel, parseTermCode, upcomingTerms } from "./shared/terms";
 
 const MODALITY_RANK: Record<string, number> = {
   online_mixed: 1,
@@ -440,7 +440,11 @@ function offeringKey(institutionId: number, prefix: string, number: string): str
   return `${institutionId}|${prefix.toUpperCase()}|${number.toUpperCase()}`;
 }
 
-export const onRequestGet: PagesFunction<Env> = async ({ env, request, waitUntil }) => {
+export async function handleReverse(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
   const query = parseQuery(request);
   if (query instanceof Response) {
     return query;
@@ -449,11 +453,11 @@ export const onRequestGet: PagesFunction<Env> = async ({ env, request, waitUntil
 
   return cachedResponse(
     `${encodeURIComponent(version)}/${reverseCacheKey(query)}`,
-    waitUntil,
+    (promise) => ctx.waitUntil(promise),
     REVERSE_CACHE_SECONDS,
     () => buildReverseResponse(env, query),
   );
-};
+}
 
 function reverseCacheKey(query: ReverseQuery): string {
   const params = new URLSearchParams({

@@ -1,11 +1,4 @@
-"""HTTP client for the public ASSIST API.
-
-These are the unauthenticated endpoints the assist.org website itself uses.
-The documented endpoints under `/apidocs/` that require an API key (notably
-`/AcademicYears/api`) are NOT used here — public key access opens around
-October 2026 per ASSIST. The client infers the latest usable year from
-published agreement metadata instead.
-"""
+"""Client for unauthenticated ASSIST endpoints; infers latest year from published agreements."""
 from __future__ import annotations
 
 import logging
@@ -19,7 +12,7 @@ log = logging.getLogger(__name__)
 
 BASE_URL = "https://prod.assistng.org"
 USER_AGENT = "FreeCreds/0.1 (+https://github.com/ivan-grebe/freecreds)"
-DEFAULT_THROTTLE_S = 0.4  # min gap between requests
+DEFAULT_THROTTLE_S = 0.4
 DEFAULT_TIMEOUT_S = 30.0
 MAX_RETRIES = 3
 
@@ -93,9 +86,7 @@ class AssistClient:
 
     @staticmethod
     def _unwrap_result(payload: Any, url_hint: str) -> Any:
-        """Endpoints under /articulation/api/ wrap responses in
-        {result, validationFailure, isSuccessful}. Others return raw lists.
-        """
+        """Unwrap /articulation/api/ envelopes; other endpoints return raw lists."""
         if isinstance(payload, dict) and "isSuccessful" in payload:
             if not payload.get("isSuccessful"):
                 raise AssistAPIError(
@@ -104,17 +95,12 @@ class AssistClient:
             return payload.get("result")
         return payload
 
-    # --- Endpoints ---
-
     def get_institutions(self) -> list[dict[str, Any]]:
         data = self._get("/Institutions/api")
         return self._unwrap_result(data, "/Institutions/api") or []
 
     def get_agreements_from(self, institution_id: int) -> list[dict[str, Any]]:
-        """List institutions that have published agreements *to* the given
-        receiving institution, with the academic year IDs in which those
-        agreements are published.
-        """
+        """List sending institutions with published agreements to the given receiving institution."""
         path = f"/articulation/api/Agreements/Published/from/{institution_id}"
         return self._unwrap_result(self._get(path), path) or []
 
@@ -125,14 +111,7 @@ class AssistClient:
         year_id: int,
         types: str = "Department",
     ) -> dict[str, Any]:
-        """Return per-{type} agreement keys and the "All{type}s" summary key
-        between the two institutions for the given academic year.
-
-        Use `types="Department"` for CSU/UC targets (the norm) and
-        `types="Major"` for AICCU/private targets that only publish at the
-        major level. The response shape is identical; only the report
-        `type` values differ ("AllDepartments" vs "AllMajors").
-        """
+        """List agreement keys for a year; use types='Major' for AICCU targets lacking Department summaries."""
         path = (
             f"/articulation/api/Agreements/Published/for/{receiving_id}"
             f"/to/{sending_id}/in/{year_id}?types={types}"
@@ -140,27 +119,12 @@ class AssistClient:
         return self._unwrap_result(self._get(path), path) or {}
 
     def get_agreement(self, key: str) -> dict[str, Any]:
-        """Fetch a full agreement payload by key
-        (e.g. "74/110/to/7/AllDepartments").
-        """
         path = f"/articulation/api/Agreements?Key={quote(key, safe='')}"
         return self._unwrap_result(self._get(path), path) or {}
 
 
-# --- Helpers built atop the client ---
-
 def latest_academic_year_id(client: AssistClient, reference_institution_id: int) -> int:
-    """Infer the most recent academic year ID where at least one CCC has
-    a published agreement to the target.
-
-    We only consider `sendingYearIds` (years each CCC has published agreements
-    TO this target) — not `receivingYearIds` (years the target has published
-    its own side), because the ingester filters CCCs by `sendingYearIds`
-    containing the chosen year. Using the target's `receivingYearIds` would
-    yield a year where no CCC actually has agreements ready, producing an
-    empty filter result — common for AICCU targets whose CCC partners lag on
-    republishing.
-    """
+    """Use sendingYearIds (not receivingYearIds) so AICCU targets do not pick a year with no CCC agreements."""
     entries = client.get_agreements_from(reference_institution_id)
     max_id = 0
     for e in entries:
@@ -192,8 +156,6 @@ def institution_display_name(inst: dict[str, Any], year: int | None = None) -> s
     latest = max(names, key=lambda name: name.get("fromYear") or 0, default={})
     return latest.get("name") or (inst.get("code") or "?").strip()
 
-
-# --- Smoke test entry point ---
 
 def _smoke() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")

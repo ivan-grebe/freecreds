@@ -1,7 +1,13 @@
 name = "freecreds"
 compatibility_date = "2026-04-22"
-pages_build_output_dir = "src/frontend"
-# Run `npm run cf:db:create` and paste the returned ID here before deploying.
+main = "src/api/index.ts"
+
+[assets]
+directory = "src/web"
+binding = "ASSETS"
+not_found_handling = "404-page"
+run_worker_first = ["/api", "/api/*"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "freecreds-db-v2"

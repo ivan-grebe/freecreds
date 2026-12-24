@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { expect, it, vi } from "vitest";
-import { renderResults } from "../../src/frontend/scripts/results.js";
-import { cvcSourceHref, dedupeBundleRows } from "../../src/frontend/scripts/ui-logic.js";
+import { renderResults } from "../../src/web/scripts/results.js";
+import { cvcSourceHref, dedupeBundleRows } from "../../src/web/scripts/ui-logic.js";
 
 it("combines duplicate representations of the same AND bundle and keeps the best offering status", () => {
   const shared = {

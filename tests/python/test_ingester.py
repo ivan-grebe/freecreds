@@ -1,4 +1,3 @@
-"""Tests for ingestion command failure signaling."""
 from __future__ import annotations
 
 import json
@@ -6,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from freecreds import db, ingester
-from freecreds.parser import CourseRef
+from ingest import db, ingester
+from ingest.parser import CourseRef
 
 
 def test_ingestion_keeps_bundles_and_cross_listed_reverse_results():

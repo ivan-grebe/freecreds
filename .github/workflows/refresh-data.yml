@@ -112,15 +112,13 @@ jobs:
         run: |
           TERMS="$(python - <<'PY'
           from datetime import date
-          from freecreds.terms import upcoming_terms
+          from ingest.terms import upcoming_terms
           print(",".join(t.code for t in upcoming_terms(date.today(), count=4)))
           PY
           )"
           echo "codes=$TERMS" >> "$GITHUB_OUTPUT"
 
-      # Both refreshes need stable institution/course IDs, and the ASSIST import
-      # rewrites class_offerings, so existing CVC rows must be carried through it.
-      # CVC runs also export reverse_index so the crawler only queries articulated prefixes.
+      # Preserve IDs and existing CVC rows across ASSIST imports; CVC runs use reverse_index for prefixes.
       - name: Export base tables from private D1
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -130,7 +128,7 @@ jobs:
         run: |
           python - <<'PY'
           from pathlib import Path
-          from freecreds import db
+          from ingest import db
 
           connection = db.connect(Path("data/assist.db"))
           try:
@@ -156,15 +154,15 @@ jobs:
 
       - name: Refresh ASSIST articulations
         if: steps.refresh.outputs.kind == 'assist'
-        run: python -m freecreds.ingester --all
+        run: python -m ingest.ingester --all
 
       - name: Seed upcoming terms
         run: |
           python - <<'PY'
           from datetime import date
           from pathlib import Path
-          from freecreds import db
-          from freecreds.terms import upcoming_terms
+          from ingest import db
+          from ingest.terms import upcoming_terms
 
           connection = db.connect(Path("data/assist.db"))
           try:
@@ -219,7 +217,7 @@ jobs:
 
       - name: Refresh CVC offerings
         if: steps.refresh.outputs.kind == 'cvc' || steps.refresh.outputs.enqueue_cvc_after_assist == 'true'
-        run: python -m freecreds.cvc_fetcher --terms "${{ steps.terms.outputs.codes }}"
+        run: python -m ingest.cvc_fetcher --terms "${{ steps.terms.outputs.codes }}"
 
       - name: Import CVC offerings into D1
         if: steps.refresh.outputs.kind == 'cvc' || steps.refresh.outputs.enqueue_cvc_after_assist == 'true'

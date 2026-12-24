@@ -19,7 +19,7 @@ FreeCreds helps California students find community-college courses that articula
 - Look up reverse articulation for CSU, UC, and participating private schools.
 - Handle standalone equivalents and multi-course AND bundles correctly.
 - Filter by current and upcoming terms for CVC-listed online offerings.
-- Serve fast Cloudflare Pages Functions backed by D1.
+- Serve fast Cloudflare Workers with Static Assets backed by D1.
 - Refresh data on a schedule through GitHub Actions.
 
 ## Run locally
@@ -33,7 +33,7 @@ python -m pip install -c requirements-dev.lock -e ".[dev]"
 npm ci
 ```
 
-Run the site and API locally through Cloudflare Pages:
+Run the site and API locally through Wrangler:
 
 ```bash
 npm run cf:dev
@@ -45,11 +45,11 @@ npm run cf:dev
 npm run check
 ```
 
-That runs Python and JavaScript lint, TypeScript typechecking, and both test suites. Database tests apply the real migrations; API query tests execute against SQLite. GitHub Actions runs the same checks on every pull request and each push to `main`.
+That runs Python and JavaScript lint, TypeScript typechecking, and both test suites. Database tests apply `schema.sql`; API query tests execute against SQLite. GitHub Actions runs the same checks on every pull request and each push to `main`.
 
 ## Deployment
 
-Pushing to `main` deploys automatically: once CI passes, the [deploy workflow](.github/workflows/deploy.yml) applies database migrations and publishes the Pages site. You can also trigger it manually from the Actions tab, in which case it runs the full check suite first.
+Pushing to `main` deploys automatically: once CI passes, the [deploy workflow](.github/workflows/deploy.yml) applies `schema.sql` and deploys the Cloudflare Worker and static assets. You can also trigger it manually from the Actions tab, in which case it runs the full check suite first.
 
 To deploy by hand instead:
 
@@ -58,12 +58,9 @@ npm run cf:db:schema
 npm run cf:deploy
 ```
 
-The migration baseline represents the production schema as of September 5, 2026.
-Older local SQLite databases should be regenerated before running ingestion.
-
 ### First-time database setup
 
-Create a D1 database, put its ID in `wrangler.toml`, then apply every migration:
+Create a D1 database, put its ID in `wrangler.toml`, then apply `schema.sql`:
 
 ```bash
 npm run cf:db:create
@@ -73,8 +70,8 @@ npm run cf:db:schema
 Build a local database and export it in D1-sized chunks:
 
 ```bash
-python -m freecreds.ingester --all
-python -m freecreds.cvc_fetcher
+python -m ingest.ingester --all
+python -m ingest.cvc_fetcher
 npm run cf:db:dump
 npm run cf:db:import
 ```
@@ -89,7 +86,7 @@ Repository secrets used by the deploy and refresh workflows:
 
 | Secret | Purpose |
 | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | Pages deploys, plus D1 read/write and export |
+| `CLOUDFLARE_API_TOKEN` | Workers deploys, plus D1 read/write and export |
 | `CLOUDFLARE_ACCOUNT_ID` | Account that owns the database |
 
 For production, configure Cloudflare rate limiting or WAF rules for `/api/*`, and review logging, caching, analytics, and retention settings.
