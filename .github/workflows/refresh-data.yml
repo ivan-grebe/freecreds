@@ -127,6 +127,7 @@ jobs:
             "${EXTRA_TABLES[@]}" \
             --no-schema
           sqlite3 data/assist.db < d1_base.sql
+          cp data/assist.db data/assist-baseline.db
           python - <<'PY'
           from datetime import date
           from pathlib import Path
@@ -191,7 +192,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          node scripts/dump-cvc-for-d1.mjs data/assist.db d1_cvc_import "${{ steps.terms.outputs.codes }}"
+          node scripts/dump-cvc-for-d1.mjs data/assist.db d1_cvc_import "${{ steps.terms.outputs.codes }}" data/assist-baseline.db
           node scripts/import-d1-chunks.mjs d1_cvc_import "$D1_DATABASE_NAME"
 
       - name: Mark CVC job completed

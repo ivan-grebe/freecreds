@@ -14,9 +14,13 @@ if (!existsSync(manifestPath)) {
 }
 
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-if (!Array.isArray(manifest.parts) || !manifest.parts.length) {
-  console.error(`No import parts listed in ${manifestPath}`);
+if (!Array.isArray(manifest.parts)) {
+  console.error(`Invalid import manifest: ${manifestPath}`);
   process.exit(1);
+}
+if (!manifest.parts.length) {
+  console.log("No D1 changes to import.");
+  process.exit(0);
 }
 
 function runWrangler(args, stdio = "inherit") {

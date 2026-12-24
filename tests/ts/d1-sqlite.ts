@@ -22,6 +22,9 @@ export function createTestDatabase() {
         },
       };
     },
+    async batch(statements: Array<{ all(): Promise<{ results: unknown[] }> }>) {
+      return Promise.all(statements.map((statement) => statement.all()));
+    },
   } as unknown as D1Database;
 
   return { sqlite, db };

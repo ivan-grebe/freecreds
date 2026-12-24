@@ -8,6 +8,7 @@ import type {
 } from "./shared/api-types";
 import {
   allRows,
+  batchRows,
   chunks,
   placeholders,
   uniqueNumbers,
@@ -217,19 +218,21 @@ async function getReceivingCourse(
   }, { status: 404 });
 }
 
-async function resolveTerms(
+function prepareResolveTerms(
   env: Env,
   requestedCodes: string[],
-): Promise<ResolvedTerm[]> {
-  if (!requestedCodes.length) return [];
+): D1PreparedStatement | null {
+  if (!requestedCodes.length) return null;
+  return env.DB.prepare(
+    `SELECT id, code, label FROM terms WHERE code IN (${placeholders(requestedCodes.length)})`,
+  ).bind(...requestedCodes);
+}
 
-  const rows = await allRows<TermRow & { code: string }>(
-    env.DB.prepare(
-      `SELECT id, code, label FROM terms WHERE code IN (${placeholders(requestedCodes.length)})`,
-    ).bind(...requestedCodes),
-  );
+function hydrateResolvedTerms(
+  requestedCodes: string[],
+  rows: Array<TermRow & { code: string }>,
+): ResolvedTerm[] {
   const byCode = new Map(rows.map((row) => [row.code, row]));
-
   return requestedCodes.map((code) => {
     const parsed = parseTermCode(code);
     if (!parsed) throw new Error(`Validated term could not be parsed: ${code}`);
@@ -238,12 +241,12 @@ async function resolveTerms(
   });
 }
 
-async function queryReverseRows(
+function prepareReverseRows(
   env: Env,
   courseId: number,
   yearId: number | null,
   standaloneOnly: boolean,
-): Promise<ReverseIndexRow[]> {
+): D1PreparedStatement {
   let sql = `
     SELECT cc.code AS cc_code, cc.name AS cc_name, cc.assist_id AS cc_assist_id,
            c_cc.id AS cc_course_id,
@@ -275,17 +278,14 @@ async function queryReverseRows(
     ORDER BY cc.name, c_cc.prefix, c_cc.number
   `;
 
-  return await allRows<ReverseIndexRow>(env.DB.prepare(sql).bind(...params));
+  return env.DB.prepare(sql).bind(...params);
 }
 
-async function queryUpcomingTermIds(env: Env): Promise<number[]> {
+function prepareUpcomingTermIds(env: Env): D1PreparedStatement {
   const codes = upcomingTerms(new Date(), 4).map((term) => term.code);
-  const rows = await allRows<{ id: number }>(
-    env.DB.prepare(
-      `SELECT id FROM terms WHERE code IN (${placeholders(codes.length)})`,
-    ).bind(...codes),
-  );
-  return rows.map((row) => row.id);
+  return env.DB.prepare(
+    `SELECT id FROM terms WHERE code IN (${placeholders(codes.length)})`,
+  ).bind(...codes);
 }
 
 async function queryOfferings(
@@ -311,24 +311,22 @@ async function queryOfferings(
 
   const uniqueKeys = [...seen.values()];
   const maxKeysPerQuery = Math.max(1, Math.floor((90 - termIds.length) / 3));
-  const chunkRows = await Promise.all(chunks(uniqueKeys, maxKeysPerQuery).map((keyChunk) => {
+  const statements = chunks(uniqueKeys, maxKeysPerQuery).map((keyChunk) => {
     const termMarks = placeholders(termIds.length);
     const keyMarks = tuplePlaceholders(keyChunk.length);
     const params: Array<string | number> = [...termIds];
     for (const key of keyChunk) {
       params.push(key.institutionId, key.prefix, key.number);
     }
-    return allRows<OfferingRow & { term_id: number }>(
-      env.DB.prepare(`
-        SELECT institution_id, UPPER(prefix) AS prefix,
-               UPPER(number) AS number, term_id, modality, source_ref
-        FROM class_offerings
-        WHERE term_id IN (${termMarks})
-          AND (institution_id, prefix, number) IN (VALUES ${keyMarks})
-      `).bind(...params),
-    );
-  }));
-  for (const offering of chunkRows.flat()) {
+    return env.DB.prepare(`
+      SELECT institution_id, prefix, number, term_id, modality, source_ref
+      FROM class_offerings
+      WHERE term_id IN (${termMarks})
+        AND (institution_id, prefix, number) IN (VALUES ${keyMarks})
+    `).bind(...params);
+  });
+  const offerings = await batchRows<OfferingRow & { term_id: number }>(env.DB, statements);
+  for (const offering of offerings) {
     const key = offeringKey(offering.institution_id, offering.prefix, offering.number);
     let byTerm = modalities.get(key);
     if (!byTerm) {
@@ -388,27 +386,25 @@ async function queryCompanions(
     parsedRows.flatMap((item) => [...item.companionIds, ...item.receivingCompanionIds]),
   );
 
-  const chunkRows = await Promise.all(chunks(allIds, 80).map((idChunk) => (
-    allRows<ReceivingCourseRow>(
-      env.DB.prepare(`
-        SELECT id, prefix, number, title, min_units, max_units
-        FROM courses
-        WHERE id IN (${placeholders(idChunk.length)})
-      `).bind(...idChunk),
-    )
-  )));
-  for (const row of chunkRows.flat()) {
+  const statements = chunks(allIds, 80).map((idChunk) => (
+    env.DB.prepare(`
+      SELECT id, prefix, number, title, min_units, max_units
+      FROM courses
+      WHERE id IN (${placeholders(idChunk.length)})
+    `).bind(...idChunk)
+  ));
+  for (const row of await batchRows<ReceivingCourseRow>(env.DB, statements)) {
     companionMap.set(row.id, courseRowToObj(row));
   }
 
   return companionMap;
 }
 
-async function queryNoArticulation(
+function prepareNoArticulation(
   env: Env,
   courseId: number,
   yearId: number | null,
-): Promise<NoArticulationRow[]> {
+): D1PreparedStatement {
   let sql = `
     SELECT DISTINCT cc.code AS cc_code, cc.name AS cc_name,
            a.no_articulation_reason
@@ -433,7 +429,7 @@ async function queryNoArticulation(
     ORDER BY cc.name
   `;
 
-  return await allRows<NoArticulationRow>(env.DB.prepare(sql).bind(...params));
+  return env.DB.prepare(sql).bind(...params);
 }
 
 function offeringKey(institutionId: number, prefix: string, number: string): string {
@@ -503,12 +499,28 @@ export async function buildReverseResponse(env: Env, query: ReverseQuery): Promi
   }
 
   const hasTermFilter = query.termCodes.length > 0;
-  const [terms, reverseRows, noArtRows, upcomingTermIds] = await Promise.all([
-    resolveTerms(env, query.termCodes),
-    queryReverseRows(env, course.id, yearId, query.standaloneOnly),
-    queryNoArticulation(env, course.id, yearId),
-    query.asyncOnly && !hasTermFilter ? queryUpcomingTermIds(env) : [],
-  ]);
+  const needUpcoming = query.asyncOnly && !hasTermFilter;
+  const batchStatements: D1PreparedStatement[] = [
+    prepareReverseRows(env, course.id, yearId, query.standaloneOnly),
+    prepareNoArticulation(env, course.id, yearId),
+  ];
+  const termsStmt = prepareResolveTerms(env, query.termCodes);
+  if (termsStmt) batchStatements.push(termsStmt);
+  if (needUpcoming) batchStatements.push(prepareUpcomingTermIds(env));
+
+  const batchResults = await env.DB.batch(batchStatements);
+  const reverseRows = (batchResults[0].results || []) as ReverseIndexRow[];
+  const noArtRows = (batchResults[1].results || []) as NoArticulationRow[];
+  let idx = 2;
+  const terms = termsStmt
+    ? hydrateResolvedTerms(
+      query.termCodes,
+      (batchResults[idx++].results || []) as Array<TermRow & { code: string }>,
+    )
+    : [];
+  const upcomingTermIds = needUpcoming
+    ? ((batchResults[idx].results || []) as Array<{ id: number }>).map((row) => row.id)
+    : [];
   const selectedTermIds = terms.flatMap((term) => term.id == null ? [] : [term.id]);
   const offeringTermIds = hasTermFilter ? selectedTermIds : upcomingTermIds;
   const rows = hasTermFilter && !selectedTermIds.length ? [] : reverseRows;

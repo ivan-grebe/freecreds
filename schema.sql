@@ -8,7 +8,6 @@ CREATE TABLE IF NOT EXISTS institutions (
 );
 CREATE INDEX IF NOT EXISTS idx_inst_code_nocase
   ON institutions(code COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_inst_category ON institutions(category);
 
 CREATE TABLE IF NOT EXISTS courses (
   id INTEGER PRIMARY KEY,
@@ -22,7 +21,6 @@ CREATE TABLE IF NOT EXISTS courses (
   is_terminated BOOLEAN NOT NULL DEFAULT 0,
   UNIQUE(institution_id, course_identifier_parent_id)
 );
-CREATE INDEX IF NOT EXISTS idx_courses_lookup ON courses(institution_id, prefix, number);
 CREATE INDEX IF NOT EXISTS idx_courses_lookup_nocase
   ON courses(institution_id, prefix COLLATE NOCASE, number COLLATE NOCASE);
 
@@ -81,10 +79,8 @@ CREATE TABLE IF NOT EXISTS class_offerings (
   fetched_at TEXT NOT NULL,
   UNIQUE(institution_id, prefix, number, term_id, source_ref)
 );
-CREATE INDEX IF NOT EXISTS idx_offerings_source_term
-  ON class_offerings(source, term_id);
 CREATE INDEX IF NOT EXISTS idx_offerings_term_lookup
-  ON class_offerings(term_id, institution_id, prefix, number);
+  ON class_offerings(term_id, institution_id, prefix, number, modality, source_ref);
 
 CREATE TABLE IF NOT EXISTS ingest_jobs (
   id TEXT PRIMARY KEY,
@@ -96,5 +92,5 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
   error TEXT,
   metadata TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_ingest_jobs_kind_started
-  ON ingest_jobs(kind, started_at);
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status_kind_finished
+  ON ingest_jobs(status, kind, finished_at);

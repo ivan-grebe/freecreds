@@ -5,6 +5,15 @@ export async function allRows<T extends Record<string, unknown>>(
   return results || [];
 }
 
+export async function batchRows<T extends Record<string, unknown>>(
+  db: D1Database,
+  statements: D1PreparedStatement[],
+): Promise<T[]> {
+  if (!statements.length) return [];
+  const results = await db.batch<T>(statements);
+  return results.flatMap((result) => result.results || []);
+}
+
 export function placeholders(count: number): string {
   if (!Number.isInteger(count) || count <= 0) {
     throw new Error(`Invalid placeholder count: ${count}`);
