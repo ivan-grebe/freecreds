@@ -229,7 +229,13 @@ def test_write_offerings_upserts_idempotently_and_tracks_skipped_colleges():
     assert counts == {"written": 1, "skipped_unknown_college": 1, "skipped_missing_institution": 1}
 
     write_offerings(conn, [records[0]], term)
-    assert conn.execute("SELECT COUNT(*) FROM class_offerings").fetchone()[0] == 1
+    sync_same = OfferingRecord(
+        "Coalinga College", "MATH", "45", "FA26", "online_sync",
+        "https://search.cvc.edu/courses/1842959",
+    )
+    write_offerings(conn, [sync_same], term)
+    row = conn.execute("SELECT COUNT(*), modality FROM class_offerings").fetchone()
+    assert tuple(row) == (1, "online_async")
 
 
 def test_wildcard_partitions_by_college_when_hitting_window_cap(

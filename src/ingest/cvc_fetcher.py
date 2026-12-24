@@ -38,7 +38,7 @@ CVC_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 MAX_PAGES_PER_QUERY = 1_000  # emergency ceiling if CVC omits its advertised final page
 MIN_REFRESH_BASELINE = 100
 MIN_REFRESH_RATIO = 0.2
-MODALITIES = ("online_async", "online_sync")
+MODALITIES = ("online_sync", "online_async")
 WRITE_COUNT_KEYS = ("written", "skipped_unknown_college", "skipped_missing_institution")
 
 _SEARCH_STRAINER = SoupStrainer(["div", "a"])
@@ -228,6 +228,9 @@ class CVCClient:
         params = [
             ("filter[search_type]", "open_search"),
             ("filter[search_all_universities]", "true"),
+            ("filter[start_date]", ""),
+            ("filter[show_only_available]", "false"),
+            ("filter[oei_phase_2_filter]", "false"),
             ("filter[subject]", CVC_WILDCARD_SUBJECT),
         ]
         try:
@@ -363,7 +366,12 @@ def write_offerings(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(institution_id, prefix, number, term_id, source_ref)
                DO UPDATE SET course_id=excluded.course_id,
-                             modality=excluded.modality,
+                             modality=CASE
+                               WHEN cvc_offerings_staging.modality = 'online_async'
+                                 OR excluded.modality = 'online_async'
+                               THEN 'online_async'
+                               ELSE excluded.modality
+                             END,
                              fetched_at=excluded.fetched_at""",
             payload,
         )

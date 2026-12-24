@@ -236,7 +236,12 @@ def upsert_class_offerings(
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(institution_id, prefix, number, term_id, source_ref) DO UPDATE SET
              course_id=excluded.course_id,
-             modality=excluded.modality,
+             modality=CASE
+               WHEN class_offerings.modality = 'online_async'
+                 OR excluded.modality = 'online_async'
+               THEN 'online_async'
+               ELSE excluded.modality
+             END,
              fetched_at=excluded.fetched_at""",
         payload,
     )
